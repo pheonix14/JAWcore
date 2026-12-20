@@ -31,7 +31,7 @@ Build `JAW`, a standalone native Windows C++17 desktop application that tracks t
 - **No external runtime dependencies beyond:** `onnxruntime.dll` (and `DirectML.dll` when DirectML GPU EP is active) copied next to `jaw.exe`, plus the two Apache-2.0 ONNX models in `models/`.
 
 ## Approach
-Chosen: **Approach A (Phase 1 slice)** — Native C++17 Win32 desktop tracker with ONNX Runtime (DirectML + CPU fallback), MediaPipe BlazePose 33-landmark 3D pipeline, smart One-Euro + bone solver + gait detector, real-time on-screen preview, and versioned binary UDP output (`127.0.0.1:11236`). Phase 2 will add the UE 5.8 `ILiveLinkSource` C++ plugin consuming this exact packet format.
+Chosen: **Approach A (Phase 1 slice)** - Native C++17 Win32 desktop tracker with ONNX Runtime (DirectML + CPU fallback), MediaPipe BlazePose 33-landmark 3D pipeline, smart One-Euro + bone solver + gait detector, real-time on-screen preview, and versioned binary UDP output (`127.0.0.1:11236`). Phase 2 will add the UE 5.8 `ILiveLinkSource` C++ plugin consuming this exact packet format.
 
 Rejected for Phase 1:
 - **Bundled UE 5.8 OpenCV 4.5.5:** Stripped UE build (`WITH_WIN32UI=false`, MSVC-only ABI, 40.8 MB DLL).
