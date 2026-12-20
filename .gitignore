@@ -1,0 +1,27 @@
+# Build outputs
+build/
+out/
+*.obj
+*.o
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.res
+
+# Fetched third-party binaries and ML models
+third_party/
+models/*.onnx
+
+# IDE / OS / local scratch
+.vs/
+.vscode/
+.godmode/
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.*
+!.env.example
