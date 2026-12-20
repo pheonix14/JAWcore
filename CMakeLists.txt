@@ -43,6 +43,7 @@ if(MSVC)
     target_compile_options(jaw_tests PRIVATE /W4 /permissive- /EHsc)
 else()
     target_compile_options(jaw_tests PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_options(jaw_tests PRIVATE -static-libstdc++ -static-libgcc -Wl,-Bstatic -lunwind -Wl,-Bdynamic)
 endif()
 add_test(NAME jaw_tests COMMAND jaw_tests)
 
@@ -91,6 +92,7 @@ if(JAW_BUILD_APP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/onnx_pose_en
             target_compile_options(jaw_monitor PRIVATE /W4 /permissive- /EHsc)
         else()
             target_compile_options(jaw_monitor PRIVATE -Wall -Wextra)
+            target_link_options(jaw_monitor PRIVATE -static-libstdc++ -static-libgcc -Wl,-Bstatic -lunwind -Wl,-Bdynamic)
         endif()
     endif()
 
@@ -114,7 +116,7 @@ if(JAW_BUILD_APP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/onnx_pose_en
             target_compile_options(jaw PRIVATE /W4 /permissive- /EHsc)
         else()
             target_compile_options(jaw PRIVATE -Wall -Wextra)
-            target_link_options(jaw PRIVATE -municode)
+            target_link_options(jaw PRIVATE -municode -static-libstdc++ -static-libgcc -Wl,-Bstatic -lunwind -Wl,-Bdynamic)
         endif()
 
         # Copy runtime DLLs beside jaw.exe
