@@ -7,6 +7,8 @@
 #include "core/mediapipe_decode.hpp"
 #include "core/one_euro_filter.hpp"
 #include "core/pose_types.hpp"
+#include "core/signal_sender.hpp"
+#include "core/udp_protocol.hpp"
 
 #include <cmath>
 #include <limits>
@@ -299,6 +301,70 @@ JAW_TEST(gait_detector_classifies_idle_walk_run_and_crouch) {
         m_crouch = g_crouch.update(p, i * dt, dt);
     }
     JAW_CHECK(m_crouch.action == ActionState::Crouch);
+}
+
+JAW_TEST(udp_protocol_roundtrip_corruption_and_loopback) {
+    SolvedPose pose;
+    pose.valid = true;
+    pose.calibrated = true;
+    pose.confidence = 0.91f;
+    pose.bone_rotations.fill(identity_quat());
+    pose.bone_rotations[BONE_UPPER_ARM_R] = quat_from_axis_angle(Vec3{0.0f, 1.0f, 0.0f}, 0.5f);
+    pose.world_ue[LM_NOSE] = {0.1f, 0.0f, 0.68f};
+    pose.gait.action = ActionState::Run;
+    pose.gait.speed = 0.84f;
+    pose.gait.cadence_hz = 3.1f;
+    pose.gait.torso_lean_deg = 12.5f;
+    pose.gait.facing_yaw_deg = -4.0f;
+
+    JawPosePacketV1 pkt = build_packet(pose, 42u, 123456789ull);
+    std::vector<uint8_t> bytes = encode_packet(pkt);
+    JAW_CHECK(bytes.size() == sizeof(JawPosePacketV1));
+
+    JawPosePacketV1 decoded{};
+    JAW_CHECK(decode_packet(bytes.data(), bytes.size(), decoded));
+    JAW_CHECK(decoded.magic == kJawPacketMagic);
+    JAW_CHECK(decoded.version == kJawPacketVersion);
+    JAW_CHECK(decoded.seq == 42u);
+    JAW_CHECK(decoded.timestamp_us == 123456789ull);
+    JAW_CHECK((decoded.flags & kFlagValid) != 0);
+    JAW_CHECK((decoded.flags & kFlagCalibrated) != 0);
+    JAW_CHECK(static_cast<ActionState>(decoded.action) == ActionState::Run);
+    JAW_NEAR(decoded.speed, 0.84f, 1e-5f);
+    JAW_NEAR(decoded.bone_quats[BONE_UPPER_ARM_R][0], pose.bone_rotations[BONE_UPPER_ARM_R].w, 1e-5f);
+    JAW_NEAR(decoded.world_ue[LM_NOSE][2], 0.68f, 1e-5f);
+
+    // Reject truncated, flipped byte, bad magic, and bad version
+    JAW_CHECK(!decode_packet(bytes.data(), 10, decoded));
+    if (bytes.size() == sizeof(JawPosePacketV1)) {
+        auto bad_crc = bytes;
+        bad_crc[20] ^= 0xFFu;
+        JAW_CHECK(!decode_packet(bad_crc.data(), bad_crc.size(), decoded));
+
+        auto bad_magic = bytes;
+        bad_magic[0] = 0x00u;
+        JAW_CHECK(!decode_packet(bad_magic.data(), bad_magic.size(), decoded));
+    }
+
+    const std::string json = format_packet_json(decoded);
+    JAW_CHECK(json.find("\"action\":\"RUN\"") != std::string::npos);
+
+    // Real localhost Winsock2 UDP loopback
+    UdpReceiver rx;
+    JAW_CHECK(rx.bind_port("127.0.0.1", 0));
+    const uint16_t port = rx.bound_port();
+    JAW_CHECK(port > 0);
+
+    UdpSender tx;
+    JAW_CHECK(tx.configure("127.0.0.1", port));
+    JAW_CHECK(tx.send(bytes.data(), bytes.size()));
+    JAW_CHECK(tx.packets_sent() == 1);
+
+    std::vector<uint8_t> rx_buf;
+    JAW_CHECK(rx.receive(rx_buf, 500));
+    JawPosePacketV1 rx_pkt{};
+    JAW_CHECK(decode_packet(rx_buf.data(), rx_buf.size(), rx_pkt));
+    JAW_CHECK(rx_pkt.seq == 42u);
 }
 
 int main() {

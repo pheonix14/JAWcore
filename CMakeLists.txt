@@ -16,6 +16,8 @@ set(JAW_CORE_SOURCES
     src/core/mediapipe_decode.cpp
     src/core/bone_solver.cpp
     src/core/gait_detector.cpp
+    src/core/udp_protocol.cpp
+    src/core/signal_sender.cpp
 )
 
 add_library(jaw_core STATIC ${JAW_CORE_SOURCES})
