@@ -114,6 +114,7 @@ if(JAW_BUILD_APP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/onnx_pose_en
             target_compile_options(jaw PRIVATE /W4 /permissive- /EHsc)
         else()
             target_compile_options(jaw PRIVATE -Wall -Wextra)
+            target_link_options(jaw PRIVATE -municode)
         endif()
 
         # Copy runtime DLLs beside jaw.exe
