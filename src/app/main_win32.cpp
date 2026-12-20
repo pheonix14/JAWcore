@@ -1,4 +1,5 @@
 #include "app/renderer_gdi.hpp"
+#include "core/logger.hpp"
 #include "engine/camera_mf.hpp"
 #include "engine/onnx_pose_engine.hpp"
 #include "engine/tracking_pipeline.hpp"
@@ -8,6 +9,7 @@
 #include <shellapi.h>
 #include <windows.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -15,7 +17,7 @@
 
 namespace {
 
-constexpr int kSidePanelWidth = 310;
+constexpr int kSidePanelWidth = 316;
 constexpr int kTimerId = 1;
 constexpr int kIdCamCombo = 101;
 constexpr int kIdBtnStart = 102;
@@ -25,12 +27,19 @@ constexpr int kIdChkJson = 105;
 constexpr int kIdEditHost = 106;
 constexpr int kIdEditPort = 107;
 constexpr int kIdBtnApply = 108;
+constexpr int kIdBtnOpenLog = 109;
+constexpr int kIdBtnClearLog = 110;
+constexpr int kIdLogBox = 111;
 
 struct AppState {
     jaw::TrackingPipeline pipeline;
     jaw::RendererGDI renderer;
     std::vector<jaw::CameraInfo> cameras;
     std::string exe_dir;
+    std::string log_file_path;
+    uint64_t last_log_version = 0;
+    bool last_btn_running = false;
+    std::chrono::steady_clock::time_point last_paint_tp = std::chrono::steady_clock::now();
 
     HWND hwnd_cam = nullptr;
     HWND hwnd_start = nullptr;
@@ -42,7 +51,12 @@ struct AppState {
     HWND hwnd_apply = nullptr;
     HWND hwnd_lbl_cam = nullptr;
     HWND hwnd_lbl_udp = nullptr;
+    HWND hwnd_lbl_log = nullptr;
+    HWND hwnd_btn_open_log = nullptr;
+    HWND hwnd_btn_clear_log = nullptr;
+    HWND hwnd_log_box = nullptr;
     HFONT ui_font = nullptr;
+    HFONT mono_font = nullptr;
 };
 
 AppState* g_app = nullptr;
@@ -99,6 +113,25 @@ std::wstring utf8_to_wide(const std::string& s) {
     return w;
 }
 
+void refresh_log_box() {
+    if (!g_app || !g_app->hwnd_log_box) return;
+    const uint64_t ver = jaw::Logger::instance().version();
+    if (ver == g_app->last_log_version) return;
+    g_app->last_log_version = ver;
+
+    const auto lines = jaw::Logger::instance().recent_lines(80);
+    std::string joined;
+    for (const auto& l : lines) {
+        joined += l;
+        joined += "\r\n";
+    }
+    const std::wstring w = utf8_to_wide(joined);
+    SetWindowTextW(g_app->hwnd_log_box, w.c_str());
+    const int len = static_cast<int>(w.size());
+    SendMessageW(g_app->hwnd_log_box, EM_SETSEL, len, len);
+    SendMessageW(g_app->hwnd_log_box, EM_SCROLLCARET, 0, 0);
+}
+
 int run_model_self_test(const std::string& exe_dir) {
     const std::string person = resolve_model_path(exe_dir, "person_detection_mediapipe_2023mar.onnx");
     const std::string pose = resolve_model_path(exe_dir, "pose_estimation_mediapipe_2023mar.onnx");
@@ -111,7 +144,6 @@ int run_model_self_test(const std::string& exe_dir) {
     }
     std::printf("  models=%s\n", engine.describe_models().c_str());
 
-    // Synthetic 640x480 test image exercising BOTH detector and pose estimator on the active EP
     std::vector<uint8_t> img(640 * 480 * 3, 24);
     jaw::InferenceStats stats{};
     (void)engine.infer(img.data(), 640, 480, &stats);
@@ -121,8 +153,8 @@ int run_model_self_test(const std::string& exe_dir) {
         std::printf("SELF-TEST FAIL: %s\n", engine.last_error().c_str());
         return 1;
     }
-    std::printf("  infer_detect_ms=%.2f infer_pose_probe_ms=%.2f used_detector=%d\n",
-                stats.detect_ms, pose_probe_ms, stats.used_detector ? 1 : 0);
+    std::printf("  infer_detect_ms=%.2f infer_pose_probe_ms=%.2f used_detector=%d fallback=%d\n",
+                stats.detect_ms, pose_probe_ms, stats.used_detector ? 1 : 0, stats.used_center_fallback ? 1 : 0);
 
     const auto cams = jaw::CameraMF::enumerate_cameras();
     std::printf("  cameras_found=%zu\n", cams.size());
@@ -133,23 +165,29 @@ int run_model_self_test(const std::string& exe_dir) {
     return 0;
 }
 
-void layout_controls(HWND hwnd, int cw, int ch) {
-    if (!g_app || cw < kSidePanelWidth + 100) return;
-    const int x = (cw - kSidePanelWidth) + 16;
-    const int w = kSidePanelWidth - 32;
-    (void)hwnd;
-    (void)ch;
+void layout_controls(int cw, int ch) {
+    if (!g_app || cw < kSidePanelWidth + 200) return;
+    const int x = (cw - kSidePanelWidth) + 14;
+    const int w = kSidePanelWidth - 28;
 
-    MoveWindow(g_app->hwnd_lbl_cam, x, 224, w, 18, TRUE);
-    MoveWindow(g_app->hwnd_cam, x, 244, w, 200, TRUE);
-    MoveWindow(g_app->hwnd_start, x, 280, w, 34, TRUE);
-    MoveWindow(g_app->hwnd_calib, x, 322, w, 32, TRUE);
-    MoveWindow(g_app->hwnd_mirror, x, 364, w / 2, 24, TRUE);
-    MoveWindow(g_app->hwnd_json, x + w / 2, 364, w / 2, 24, TRUE);
-    MoveWindow(g_app->hwnd_lbl_udp, x, 400, w, 18, TRUE);
-    MoveWindow(g_app->hwnd_host, x, 420, w - 82, 26, TRUE);
-    MoveWindow(g_app->hwnd_port, x + w - 76, 420, 76, 26, TRUE);
-    MoveWindow(g_app->hwnd_apply, x, 454, w, 28, TRUE);
+    MoveWindow(g_app->hwnd_lbl_cam, x, 198, w, 18, TRUE);
+    MoveWindow(g_app->hwnd_cam, x, 218, w, 200, TRUE);
+    MoveWindow(g_app->hwnd_start, x, 250, w, 32, TRUE);
+    MoveWindow(g_app->hwnd_calib, x, 288, w, 30, TRUE);
+    MoveWindow(g_app->hwnd_mirror, x, 324, w / 2, 22, TRUE);
+    MoveWindow(g_app->hwnd_json, x + w / 2, 324, w / 2, 22, TRUE);
+    MoveWindow(g_app->hwnd_lbl_udp, x, 354, w, 18, TRUE);
+    MoveWindow(g_app->hwnd_host, x, 374, w - 82, 24, TRUE);
+    MoveWindow(g_app->hwnd_port, x + w - 76, 374, 76, 24, TRUE);
+    MoveWindow(g_app->hwnd_apply, x, 404, w, 26, TRUE);
+
+    const int log_header_y = 442;
+    MoveWindow(g_app->hwnd_lbl_log, x, log_header_y + 4, 96, 18, TRUE);
+    MoveWindow(g_app->hwnd_btn_open_log, x + w - 146, log_header_y, 70, 22, TRUE);
+    MoveWindow(g_app->hwnd_btn_clear_log, x + w - 70, log_header_y, 70, 22, TRUE);
+    const int log_y = log_header_y + 26;
+    const int log_h = std::max(80, ch - log_y - 32);
+    MoveWindow(g_app->hwnd_log_box, x, log_y, w, log_h, TRUE);
 }
 
 void start_tracking_from_ui() {
@@ -179,63 +217,123 @@ void start_tracking_from_ui() {
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
-            g_app->ui_font = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            g_app->ui_font = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) -> HWND {
+            g_app->mono_font = CreateFontW(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                           CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+            auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, HFONT font) -> HWND {
                 HWND h = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
                                          0, 0, 10, 10, hwnd,
                                          reinterpret_cast<HMENU>(static_cast<intptr_t>(id)),
                                          GetModuleHandleW(nullptr), nullptr);
-                SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_app->ui_font), TRUE);
+                SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
                 return h;
             };
 
-            g_app->hwnd_lbl_cam = make(L"STATIC", L"Camera Device", 0, 0);
-            g_app->hwnd_cam = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kIdCamCombo);
-            g_app->hwnd_start = make(L"BUTTON", L"START TRACKING", BS_PUSHBUTTON, kIdBtnStart);
-            g_app->hwnd_calib = make(L"BUTTON", L"CALIBRATE NEUTRAL POSE", BS_PUSHBUTTON, kIdBtnCalib);
-            g_app->hwnd_mirror = make(L"BUTTON", L"Mirror Preview", BS_AUTOCHECKBOX, kIdChkMirror);
-            g_app->hwnd_json = make(L"BUTTON", L"Show JSON", BS_AUTOCHECKBOX, kIdChkJson);
-            g_app->hwnd_lbl_udp = make(L"STATIC", L"UDP Target (Host / Port)", 0, 0);
-            g_app->hwnd_host = make(L"EDIT", L"127.0.0.1", WS_BORDER | ES_AUTOHSCROLL, kIdEditHost);
-            g_app->hwnd_port = make(L"EDIT", L"11236", WS_BORDER | ES_NUMBER | ES_CENTER, kIdEditPort);
-            g_app->hwnd_apply = make(L"BUTTON", L"APPLY UDP TARGET", BS_PUSHBUTTON, kIdBtnApply);
+            g_app->hwnd_lbl_cam = make(L"STATIC", L"Camera Device", 0, 0, g_app->ui_font);
+            g_app->hwnd_cam = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kIdCamCombo, g_app->ui_font);
+            g_app->hwnd_start = make(L"BUTTON", L"START TRACKING", BS_PUSHBUTTON, kIdBtnStart, g_app->ui_font);
+            g_app->hwnd_calib = make(L"BUTTON", L"CALIBRATE NEUTRAL POSE", BS_PUSHBUTTON, kIdBtnCalib, g_app->ui_font);
+            g_app->hwnd_mirror = make(L"BUTTON", L"Mirror Preview", BS_AUTOCHECKBOX, kIdChkMirror, g_app->ui_font);
+            g_app->hwnd_json = make(L"BUTTON", L"Log JSON", BS_AUTOCHECKBOX, kIdChkJson, g_app->ui_font);
+            g_app->hwnd_lbl_udp = make(L"STATIC", L"UDP Target (Host / Port)", 0, 0, g_app->ui_font);
+            g_app->hwnd_host = make(L"EDIT", L"127.0.0.1", WS_BORDER | ES_AUTOHSCROLL, kIdEditHost, g_app->ui_font);
+            g_app->hwnd_port = make(L"EDIT", L"11236", WS_BORDER | ES_NUMBER | ES_CENTER, kIdEditPort, g_app->ui_font);
+            g_app->hwnd_apply = make(L"BUTTON", L"APPLY UDP TARGET", BS_PUSHBUTTON, kIdBtnApply, g_app->ui_font);
+            g_app->hwnd_lbl_log = make(L"STATIC", L"Live Logger", 0, 0, g_app->ui_font);
+            g_app->hwnd_btn_open_log = make(L"BUTTON", L"Open Log", BS_PUSHBUTTON, kIdBtnOpenLog, g_app->ui_font);
+            g_app->hwnd_btn_clear_log = make(L"BUTTON", L"Clear", BS_PUSHBUTTON, kIdBtnClearLog, g_app->ui_font);
+            g_app->hwnd_log_box = make(
+                L"EDIT", L"",
+                WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+                kIdLogBox, g_app->mono_font);
 
             SendMessageW(g_app->hwnd_mirror, BM_SETCHECK, BST_CHECKED, 0);
 
             g_app->cameras = jaw::CameraMF::enumerate_cameras();
             if (g_app->cameras.empty()) {
                 SendMessageW(g_app->hwnd_cam, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"No camera detected"));
+                jaw::Logger::instance().warn("CAMERA", "No webcam devices found during startup");
             } else {
                 for (const auto& cam : g_app->cameras) {
                     const std::wstring label = utf8_to_wide(std::to_string(cam.index) + ": " + cam.name);
                     SendMessageW(g_app->hwnd_cam, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+                    jaw::Logger::instance().info("CAMERA", "Detected [" + std::to_string(cam.index) + "] " + cam.name);
                 }
             }
             SendMessageW(g_app->hwnd_cam, CB_SETCURSEL, 0, 0);
 
-            // Enable dark mode titlebar on Windows 10/11
             BOOL dark = TRUE;
             DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
 
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            layout_controls(hwnd, rc.right - rc.left, rc.bottom - rc.top);
+            layout_controls(rc.right - rc.left, rc.bottom - rc.top);
+            refresh_log_box();
             SetTimer(hwnd, kTimerId, 33, nullptr);
             return 0;
         }
         case WM_CTLCOLORSTATIC: {
             HDC hdc = reinterpret_cast<HDC>(wp);
+            if (reinterpret_cast<HWND>(lp) == g_app->hwnd_log_box) {
+                SetTextColor(hdc, RGB(186, 202, 232));
+                SetBkColor(hdc, RGB(12, 15, 22));
+                static HBRUSH log_br = CreateSolidBrush(RGB(12, 15, 22));
+                return reinterpret_cast<LRESULT>(log_br);
+            }
             SetTextColor(hdc, RGB(220, 224, 236));
             SetBkColor(hdc, RGB(22, 26, 38));
             static HBRUSH panel_br = CreateSolidBrush(RGB(22, 26, 38));
             return reinterpret_cast<LRESULT>(panel_br);
         }
         case WM_SIZE:
-            layout_controls(hwnd, LOWORD(lp), HIWORD(lp));
+            layout_controls(LOWORD(lp), HIWORD(lp));
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case WM_LBUTTONDOWN: {
+            const int mx = static_cast<int>(static_cast<short>(LOWORD(lp)));
+            const int my = static_cast<int>(static_cast<short>(HIWORD(lp)));
+            g_app->renderer.viewport3d().on_mouse_down(mx, my, g_app->renderer.last_viewport3d_rect());
+            if (g_app->renderer.viewport3d().is_dragging()) {
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (g_app->renderer.viewport3d().is_dragging()) {
+                const int mx = static_cast<int>(static_cast<short>(LOWORD(lp)));
+                const int my = static_cast<int>(static_cast<short>(HIWORD(lp)));
+                g_app->renderer.viewport3d().on_mouse_move(mx, my);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (g_app->renderer.viewport3d().is_dragging()) {
+                g_app->renderer.viewport3d().on_mouse_up();
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_LBUTTONDBLCLK: {
+            POINT pt{static_cast<int>(static_cast<short>(LOWORD(lp))),
+                     static_cast<int>(static_cast<short>(HIWORD(lp)))};
+            const RECT r = g_app->renderer.last_viewport3d_rect();
+            if (PtInRect(&r, pt)) {
+                g_app->renderer.viewport3d().reset_camera();
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            POINT pt{static_cast<int>(static_cast<short>(LOWORD(lp))),
+                     static_cast<int>(static_cast<short>(HIWORD(lp)))};
+            ScreenToClient(hwnd, &pt);
+            const RECT r = g_app->renderer.last_viewport3d_rect();
+            if (PtInRect(&r, pt)) {
+                g_app->renderer.viewport3d().on_mouse_wheel(GET_WHEEL_DELTA_WPARAM(wp));
+            }
+            return 0;
+        }
         case WM_COMMAND: {
             const int id = LOWORD(wp);
             if (id == kIdBtnStart) {
@@ -259,14 +357,25 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (port_i > 0 && port_i <= 65535 && !host.empty()) {
                     g_app->pipeline.update_udp_target(host, static_cast<uint16_t>(port_i));
                 }
+            } else if (id == kIdBtnOpenLog) {
+                if (!g_app->log_file_path.empty()) {
+                    ShellExecuteW(hwnd, L"open", utf8_to_wide(g_app->log_file_path).c_str(),
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            } else if (id == kIdBtnClearLog) {
+                jaw::Logger::instance().clear_recent();
+                refresh_log_box();
             }
             return 0;
         }
         case WM_TIMER:
             if (wp == kTimerId) {
-                if (!g_app->pipeline.is_running()) {
-                    SetWindowTextW(g_app->hwnd_start, L"START TRACKING");
+                const bool running_now = g_app->pipeline.is_running();
+                if (running_now != g_app->last_btn_running) {
+                    g_app->last_btn_running = running_now;
+                    SetWindowTextW(g_app->hwnd_start, running_now ? L"STOP TRACKING" : L"START TRACKING");
                 }
+                refresh_log_box();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -277,23 +386,31 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc{};
             GetClientRect(hwnd, &rc);
+            const auto now = std::chrono::steady_clock::now();
+            const float dt = std::chrono::duration<float>(now - g_app->last_paint_tp).count();
+            g_app->last_paint_tp = now;
             const jaw::UiSnapshot snap = g_app->pipeline.snapshot();
-            g_app->renderer.render(hdc, rc, snap, kSidePanelWidth);
+            g_app->renderer.render(hdc, rc, snap, kSidePanelWidth, dt);
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize.x = 900;
-            mmi->ptMinTrackSize.y = 560;
+            mmi->ptMinTrackSize.x = 1080;
+            mmi->ptMinTrackSize.y = 600;
             return 0;
         }
         case WM_DESTROY:
             KillTimer(hwnd, kTimerId);
             g_app->pipeline.stop();
+            jaw::Logger::instance().info("APP", "JAW Body Tracker closed");
             if (g_app->ui_font) {
                 DeleteObject(g_app->ui_font);
                 g_app->ui_font = nullptr;
+            }
+            if (g_app->mono_font) {
+                DeleteObject(g_app->mono_font);
+                g_app->mono_font = nullptr;
             }
             PostQuitMessage(0);
             return 0;
@@ -338,15 +455,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     AppState app;
     app.exe_dir = exe_dir;
+    app.log_file_path = exe_dir + "\\logs\\jaw.log";
+    jaw::Logger::instance().configure_file(app.log_file_path);
+    jaw::Logger::instance().info("APP", "JAW Body Tracker starting (log=" + app.log_file_path + ")");
     g_app = &app;
 
     HICON hIconBig = static_cast<HICON>(
-        LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR));
+        LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                   GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
     HICON hIconSmall = static_cast<HICON>(
-        LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512) /* IDC_ARROW */);
@@ -360,9 +483,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         0,
         wc.lpszClassName,
         L"JAW Body Tracker",
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT,
-        1120, 660,
+        1360, 720,
         nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
 

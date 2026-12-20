@@ -45,6 +45,17 @@ COLORREF action_color(ActionState act) {
     return RGB(72, 80, 102);
 }
 
+const char* track_state_label(TrackStatus s) {
+    switch (s) {
+        case TrackStatus::Searching: return "SEARCH";
+        case TrackStatus::Acquired: return "ACQUIRED";
+        case TrackStatus::Tracking: return "LOCKED";
+        case TrackStatus::GraceHold: return "HOLD";
+        case TrackStatus::Lost: return "LOST";
+    }
+    return "SEARCH";
+}
+
 void fill_solid(HDC dc, const RECT& r, COLORREF c) {
     HBRUSH br = CreateSolidBrush(c);
     FillRect(dc, &r, br);
@@ -74,16 +85,16 @@ void draw_text_w(HDC dc, const std::wstring& txt, RECT r, COLORREF color, HFONT 
 } // namespace
 
 RendererGDI::RendererGDI() {
-    font_title_ = CreateFontW(22, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    font_title_ = CreateFontW(21, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                               DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    font_body_ = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    font_body_ = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                              DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    font_badge_ = CreateFontW(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    font_badge_ = CreateFontW(17, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                               DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    font_mono_ = CreateFontW(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+    font_mono_ = CreateFontW(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                              FIXED_PITCH | FF_MODERN, L"Consolas");
 }
@@ -124,7 +135,7 @@ void RendererGDI::ensure_backbuffer(HDC ref_dc, int width, int height) {
     buf_h_ = height;
 }
 
-void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapshot& snap, int side_panel_width) {
+void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapshot& snap, int side_panel_width, float dt_sec) {
     const int cw = client_rect.right - client_rect.left;
     const int ch = client_rect.bottom - client_rect.top;
     if (cw <= 0 || ch <= 0) return;
@@ -132,14 +143,13 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
     ensure_backbuffer(target_dc, cw, ch);
     HDC dc = mem_dc_;
 
-    // Background split: video canvas on left, control panel on right
-    const int view_w = std::max(100, cw - side_panel_width);
+    // Background split: [ Webcam | 3D Mannequin ] on left, controls + live logger on right
+    const int view_w = std::max(240, cw - side_panel_width);
     RECT r_view{0, 0, view_w, ch};
     RECT r_panel{view_w, 0, cw, ch};
     fill_solid(dc, r_view, kBgCanvas);
     fill_solid(dc, r_panel, kBgPanel);
 
-    // Subtle divider line
     HPEN div_pen = CreatePen(PS_SOLID, 1, kBorder);
     HGDIOBJ old_pen = SelectObject(dc, div_pen);
     MoveToEx(dc, view_w, 0, nullptr);
@@ -147,23 +157,32 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
     SelectObject(dc, old_pen);
     DeleteObject(div_pen);
 
-    // Aspect-fit video region inside viewport
-    const int pad = 16;
-    const int avail_w = std::max(64, view_w - pad * 2);
-    const int avail_h = std::max(64, ch - pad * 2 - 58);
+    const int pad = 12;
+    const int gap = 10;
+    const int inner_w = std::max(120, view_w - pad * 2 - gap);
+    const int cam_w = static_cast<int>(inner_w * 0.56f);
+    const int rig_w = inner_w - cam_w;
+    const int stage_top = pad;
+    const int stage_bot = ch - 58;
+    const int stage_h = std::max(80, stage_bot - stage_top);
 
-    RECT vid_rect{pad, pad, pad + avail_w, pad + avail_h};
+    const RECT cam_box{pad, stage_top, pad + cam_w, stage_bot};
+    const RECT rig_box{cam_box.right + gap, stage_top, cam_box.right + gap + rig_w, stage_bot};
+    last_vp3d_rect_ = rig_box;
+
+    // 1. Webcam 2D skeleton pane (clipped so off-screen landmarks never draw over 3D/panel)
+    const int saved_cam_clip = SaveDC(dc);
+    IntersectClipRect(dc, cam_box.left, cam_box.top, cam_box.right, cam_box.bottom);
     if (snap.width > 0 && snap.height > 0 &&
         snap.rgb24.size() == static_cast<size_t>(snap.width * snap.height * 3)) {
-        const float scale = std::min(static_cast<float>(avail_w) / static_cast<float>(snap.width),
-                                     static_cast<float>(avail_h) / static_cast<float>(snap.height));
+        fill_solid(dc, cam_box, RGB(10, 12, 18));
+        const float scale = std::min(static_cast<float>(cam_w) / static_cast<float>(snap.width),
+                                     static_cast<float>(stage_h) / static_cast<float>(snap.height));
         const int draw_w = std::max(1, static_cast<int>(snap.width * scale));
         const int draw_h = std::max(1, static_cast<int>(snap.height * scale));
-        const int ox = pad + (avail_w - draw_w) / 2;
-        const int oy = pad + (avail_h - draw_h) / 2;
-        vid_rect = {ox, oy, ox + draw_w, oy + draw_h};
+        const int ox = cam_box.left + (cam_w - draw_w) / 2;
+        const int oy = cam_box.top + (stage_h - draw_h) / 2;
 
-        // Convert RGB24 -> BGR24 top-down DIB for StretchDIBits
         const int row_bytes = ((snap.width * 3 + 3) / 4) * 4;
         std::vector<uint8_t> dib(static_cast<size_t>(row_bytes * snap.height), 0);
         for (int y = 0; y < snap.height; ++y) {
@@ -179,27 +198,25 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = snap.width;
-        bmi.bmiHeader.biHeight = -snap.height; // top-down
+        bmi.bmiHeader.biHeight = -snap.height;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 24;
         bmi.bmiHeader.biCompression = BI_RGB;
 
         SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
         StretchDIBits(dc, ox, oy, draw_w, draw_h, 0, 0, snap.width, snap.height,
                       dib.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
 
         auto to_px = [&](float lx, float ly) -> POINT {
-            return {
-                ox + static_cast<int>(lx * scale),
-                oy + static_cast<int>(ly * scale)
-            };
+            return {ox + static_cast<int>(lx * scale), oy + static_cast<int>(ly * scale)};
         };
 
-        // Overlay person bounding box
         if (snap.raw_pose.valid) {
             const POINT p1 = to_px(snap.raw_pose.bbox_x1, snap.raw_pose.bbox_y1);
             const POINT p2 = to_px(snap.raw_pose.bbox_x2, snap.raw_pose.bbox_y2);
-            HPEN box_pen = CreatePen(PS_DASH, 1, kAccent);
+            const COLORREF box_col = (snap.track_status == TrackStatus::GraceHold) ? kAmber : kAccent;
+            HPEN box_pen = CreatePen(PS_DASH, 1, box_col);
             HGDIOBJ op = SelectObject(dc, box_pen);
             HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
             Rectangle(dc, p1.x, p1.y, p2.x, p2.y);
@@ -207,7 +224,6 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
             SelectObject(dc, ob);
             DeleteObject(box_pen);
 
-            // Overlay skeleton bones
             for (const auto& edge : kSkeletonEdges) {
                 const auto& a = snap.raw_pose.screen[static_cast<size_t>(edge.first)];
                 const auto& b = snap.raw_pose.screen[static_cast<size_t>(edge.second)];
@@ -224,7 +240,6 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
                 DeleteObject(bone_pen);
             }
 
-            // Overlay joints
             for (int i = 0; i < kNumPoseLandmarks; ++i) {
                 const auto& lm = snap.raw_pose.screen[static_cast<size_t>(i)];
                 if (lm.visibility < 0.25f) continue;
@@ -241,92 +256,102 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
                 DeleteObject(jpen);
             }
         }
-    } else {
-        draw_round_box(dc, vid_rect, 10, RGB(18, 21, 32), kBorder);
-        draw_text_w(dc,
-                    snap.running ? L"Waiting for camera frames..." : L"Press START to begin real-time body tracking",
-                    vid_rect, kTextMuted, font_title_, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
+        HPEN bp = CreatePen(PS_SOLID, 1, kBorder);
+        HGDIOBJ op = SelectObject(dc, bp);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, cam_box.left, cam_box.top, cam_box.right, cam_box.bottom);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(bp);
 
-    // Bottom live motion / speed strip inside video area
-    const RECT strip{pad, ch - 52, view_w - pad, ch - 12};
+        draw_text_w(dc, L"Webcam 2D Skeleton", {cam_box.left + 10, cam_box.top + 6, cam_box.right - 10, cam_box.top + 26},
+                    kTextMain, font_body_, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        draw_round_box(dc, cam_box, 8, RGB(18, 21, 32), kBorder);
+        draw_text_w(dc,
+                    snap.running ? L"Waiting for camera frames..." : L"Press START to begin tracking",
+                    cam_box, kTextMuted, font_title_, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    RestoreDC(dc, saved_cam_clip);
+
+    // 2. Interactive 3D mannequin pane (driven by outgoing JawPosePacketV1 bone quaternions)
+    viewport3d_.render(dc, rig_box, snap.solved, dt_sec, font_body_, font_mono_);
+
+    // 3. Bottom action + speed strip across both panes
+    const RECT strip{pad, ch - 48, view_w - pad, ch - 10};
     draw_round_box(dc, strip, 8, RGB(20, 24, 36), kBorder);
 
     const ActionState act = snap.solved.gait.action;
-    const RECT badge{strip.left + 8, strip.top + 7, strip.left + 114, strip.bottom - 7};
+    const RECT badge{strip.left + 8, strip.top + 6, strip.left + 108, strip.bottom - 6};
     draw_round_box(dc, badge, 6, action_color(act), action_color(act));
     draw_text_w(dc, to_wide(action_name(act)), badge, RGB(255, 255, 255), font_badge_,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Speed progress bar
-    const int bar_left = badge.right + 14;
-    const int bar_right = std::min(bar_left + 210, static_cast<int>(strip.right) - 210);
+    const int bar_left = badge.right + 12;
+    const int bar_right = std::min(bar_left + 190, static_cast<int>(strip.right) - 240);
     if (bar_right > bar_left + 30) {
-        const RECT bar_bg{bar_left, strip.top + 13, bar_right, strip.bottom - 13};
+        const RECT bar_bg{bar_left, strip.top + 12, bar_right, strip.bottom - 12};
         draw_round_box(dc, bar_bg, 6, RGB(34, 40, 58), kBorder);
         const float spd = std::clamp(snap.solved.gait.speed, 0.0f, 1.0f);
         if (spd > 0.01f) {
             const int fill_r = bar_left + static_cast<int>((bar_right - bar_left) * spd);
-            const RECT bar_fg{bar_left + 1, strip.top + 14, std::max(bar_left + 6, fill_r), strip.bottom - 14};
+            const RECT bar_fg{bar_left + 1, strip.top + 13, std::max(bar_left + 6, fill_r), strip.bottom - 13};
             draw_round_box(dc, bar_fg, 5, action_color(act), action_color(act));
         }
     }
 
-    char hud_buf[160];
+    char hud_buf[180];
     std::snprintf(hud_buf, sizeof(hud_buf),
-                  "Speed: %.2f   Cadence: %.1f Hz   Lean: %.0f deg   Yaw: %.0f deg   Conf: %.0f%%",
+                  "Speed: %.2f   Cadence: %.1f Hz   Lean: %.0f deg   Yaw: %.0f deg   State: %s   Conf: %.0f%%",
                   snap.solved.gait.speed,
                   snap.solved.gait.cadence_hz,
                   snap.solved.gait.torso_lean_deg,
                   snap.solved.gait.facing_yaw_deg,
-                  snap.raw_pose.confidence * 100.0f);
-    const RECT hud_rect{std::max<LONG>(bar_right + 14, badge.right + 14), strip.top, strip.right - 12, strip.bottom};
+                  track_state_label(snap.track_status),
+                  snap.raw_pose_conf * 100.0f);
+    const RECT hud_rect{std::max<LONG>(bar_right + 12, badge.right + 12), strip.top, strip.right - 10, strip.bottom};
     draw_text_w(dc, to_wide(hud_buf), hud_rect, kTextMain, font_body_,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Side panel header and live telemetry (native controls sit below y=215)
-    const int px = view_w + 16;
-    const int pw = side_panel_width - 32;
-    draw_text_w(dc, L"JAW Body Tracker", {px, 14, px + pw, 42}, kTextMain, font_title_,
+    // 4. Right panel header & stats (controls sit y=200..440, live logger sits below)
+    const int px = view_w + 14;
+    const int pw = side_panel_width - 28;
+    draw_text_w(dc, L"JAW Body Tracker", {px, 12, px + pw, 36}, kTextMain, font_title_,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     const bool is_err = snap.status_text.find("error") != std::string::npos ||
                         snap.status_text.find("Missing") != std::string::npos ||
                         snap.status_text.find("Failed") != std::string::npos ||
                         snap.status_text.find("Invalid") != std::string::npos;
-    const COLORREF st_col = is_err ? kRed : (snap.raw_pose.valid ? kGreen : kAmber);
-    draw_text_w(dc, to_wide("Status: " + snap.status_text), {px, 44, px + pw, 82}, st_col, font_body_,
-                DT_LEFT | DT_TOP | DT_WORDBREAK);
+    const COLORREF st_col = is_err ? kRed : (snap.track_status == TrackStatus::GraceHold ? kAmber : (snap.raw_pose.valid ? kGreen : kAmber));
+    draw_text_w(dc, to_wide("Status: " + snap.status_text), {px, 38, px + pw, 62}, st_col, font_body_,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    const RECT stats_box{px, 88, px + pw, 210};
+    const RECT stats_box{px, 66, px + pw, 186};
     draw_round_box(dc, stats_box, 8, RGB(16, 19, 28), kBorder);
 
     char stats_buf[384];
     std::snprintf(stats_buf, sizeof(stats_buf),
-                  "FPS:        %.1f\n"
-                  "Inference:  %.1f ms (%s)\n"
-                  "Provider:   %s\n"
-                  "UDP Sent:   %llu (err %llu)\n"
-                  "Calibrated: %s\n"
-                  "Protocol:   JAW1 v1 (binary)",
+                  "FPS:      %.1f  |  Infer: %.1f ms\n"
+                  "Mode:     %s (%s)\n"
+                  "Provider: %s\n"
+                  "Track:    %s  (raw %.2f)\n"
+                  "UDP Sent: %llu (err %llu)\n"
+                  "Calib:    %s  |  JAW1 v1",
                   snap.fps,
                   snap.infer_ms,
-                  snap.used_detector ? "detect+pose" : "track",
+                  snap.used_detector ? "det+pose" : "track",
+                  snap.raw_pose.valid ? "ok" : "--",
                   snap.ep_name.empty() ? "Pending" : snap.ep_name.c_str(),
+                  track_state_label(snap.track_status),
+                  snap.raw_pose_conf,
                   static_cast<unsigned long long>(snap.packets_sent),
                   static_cast<unsigned long long>(snap.send_errors),
                   snap.calibrated ? "YES" : "NO");
     draw_text_w(dc, to_wide(stats_buf), {stats_box.left + 10, stats_box.top + 8, stats_box.right - 10, stats_box.bottom - 8},
-                kTextMain, font_mono_, DT_LEFT | DT_TOP);
+                kTextMain, font_mono_, DT_LEFT | DT_TOP | DT_END_ELLIPSIS);
 
-    if (!snap.last_json.empty()) {
-        const RECT jbox{px, ch - 134, px + pw, ch - 46};
-        draw_round_box(dc, jbox, 6, RGB(14, 16, 24), kBorder);
-        draw_text_w(dc, to_wide(snap.last_json), {jbox.left + 8, jbox.top + 6, jbox.right - 8, jbox.bottom - 6},
-                    kTextMuted, font_mono_, DT_LEFT | DT_TOP | DT_WORDBREAK);
-    }
-
-    draw_text_w(dc, L"i was created to create.  |  Phase 1: Native C++", {px, ch - 34, px + pw, ch - 10},
+    draw_text_w(dc, L"i was created to create.", {px, ch - 26, px + pw, ch - 8},
                 kTextMuted, font_body_, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     BitBlt(target_dc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);

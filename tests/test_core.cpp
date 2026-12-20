@@ -3,14 +3,17 @@
 #include "core/bone_solver.hpp"
 #include "core/gait_detector.hpp"
 #include "core/image_ops.hpp"
+#include "core/logger.hpp"
 #include "core/math_types.hpp"
 #include "core/mediapipe_decode.hpp"
 #include "core/one_euro_filter.hpp"
 #include "core/pose_types.hpp"
 #include "core/signal_sender.hpp"
+#include "core/tracking_stabilizer.hpp"
 #include "core/udp_protocol.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -54,11 +57,11 @@ JAW_TEST(math_quat_from_two_vectors_and_inverse) {
 }
 
 JAW_TEST(math_mp_to_ue_coordinate_mapping) {
-    // MediaPipe right-handed Y-down (x=right, y=down, z=toward camera/away)
-    // Unreal left-handed Z-up (X=forward=-z_mp, Y=right=x_mp, Z=up=-y_mp)
+    // MediaPipe right-handed Y-down (x=viewer-right, y=down, z=away-from-camera)
+    // Unreal left-handed Z-up (X=forward-toward-camera=-z_mp, Y=character-right=-x_mp, Z=up=-y_mp)
     Vec3 ue = mp_to_ue(Vec3{0.2f, -0.5f, -0.3f});
     JAW_NEAR(ue.x, 0.3f, 1e-5f);
-    JAW_NEAR(ue.y, 0.2f, 1e-5f);
+    JAW_NEAR(ue.y, -0.2f, 1e-5f);
     JAW_NEAR(ue.z, 0.5f, 1e-5f);
 }
 
@@ -78,6 +81,14 @@ JAW_TEST(one_euro_filter_suppresses_jitter_and_rejects_nan) {
     const float after_nan = filter.update(std::numeric_limits<float>::quiet_NaN(), 1.0f / 60.0f);
     JAW_CHECK(std::isfinite(after_nan));
     JAW_NEAR(after_nan, prev, 1e-6f);
+
+    // Extreme finite input must not poison internal filter state with NaN
+    OneEuroFilter f_ext(1.0f, 0.05f, 1.0f);
+    (void)f_ext.update(0.0f, 0.001f);
+    const float ext_out = f_ext.update(1e35f, 0.001f);
+    const float rec_out = f_ext.update(1.0f, 0.016f);
+    JAW_CHECK(std::isfinite(ext_out));
+    JAW_CHECK(std::isfinite(rec_out));
 
     // Step response tracks large movement quickly
     float step_out = 0.0f;
@@ -127,28 +138,30 @@ static PoseEstimate make_neutral_pose() {
         p.screen[i].visibility = 0.95f;
         p.screen[i].presence = 0.95f;
     }
-    // MediaPipe coords: x=right, y=down, z=away (hip midpoint at 0,0,0)
-    p.world[LM_LEFT_HIP] = {-0.10f, 0.0f, 0.0f};
-    p.world[LM_RIGHT_HIP] = {0.10f, 0.0f, 0.0f};
-    p.world[LM_LEFT_SHOULDER] = {-0.18f, -0.50f, 0.0f};
-    p.world[LM_RIGHT_SHOULDER] = {0.18f, -0.50f, 0.0f};
+    // Real MediaPipe facing-camera coords:
+    // anatomical RIGHT side is on viewer's LEFT (x < 0); LEFT side is on viewer's RIGHT (x > 0).
+    // y=down, z=away (hip midpoint at 0,0,0).
+    p.world[LM_LEFT_HIP] = {0.10f, 0.0f, 0.0f};
+    p.world[LM_RIGHT_HIP] = {-0.10f, 0.0f, 0.0f};
+    p.world[LM_LEFT_SHOULDER] = {0.18f, -0.50f, 0.0f};
+    p.world[LM_RIGHT_SHOULDER] = {-0.18f, -0.50f, 0.0f};
     p.world[LM_NOSE] = {0.0f, -0.68f, -0.05f};
-    p.world[LM_LEFT_EAR] = {-0.07f, -0.66f, 0.0f};
-    p.world[LM_RIGHT_EAR] = {0.07f, -0.66f, 0.0f};
-    p.world[LM_LEFT_ELBOW] = {-0.22f, -0.22f, 0.0f};
-    p.world[LM_LEFT_WRIST] = {-0.24f, 0.06f, 0.0f};
-    p.world[LM_LEFT_INDEX] = {-0.24f, 0.14f, 0.0f};
-    p.world[LM_RIGHT_ELBOW] = {0.22f, -0.22f, 0.0f};
-    p.world[LM_RIGHT_WRIST] = {0.24f, 0.06f, 0.0f};
-    p.world[LM_RIGHT_INDEX] = {0.24f, 0.14f, 0.0f};
-    p.world[LM_LEFT_KNEE] = {-0.10f, 0.44f, 0.0f};
-    p.world[LM_LEFT_ANKLE] = {-0.10f, 0.86f, 0.0f};
-    p.world[LM_LEFT_HEEL] = {-0.10f, 0.90f, 0.05f};
-    p.world[LM_LEFT_FOOT_INDEX] = {-0.10f, 0.90f, -0.12f};
-    p.world[LM_RIGHT_KNEE] = {0.10f, 0.44f, 0.0f};
-    p.world[LM_RIGHT_ANKLE] = {0.10f, 0.86f, 0.0f};
-    p.world[LM_RIGHT_HEEL] = {0.10f, 0.90f, 0.05f};
-    p.world[LM_RIGHT_FOOT_INDEX] = {0.10f, 0.90f, -0.12f};
+    p.world[LM_LEFT_EAR] = {0.07f, -0.66f, 0.0f};
+    p.world[LM_RIGHT_EAR] = {-0.07f, -0.66f, 0.0f};
+    p.world[LM_LEFT_ELBOW] = {0.22f, -0.22f, 0.0f};
+    p.world[LM_LEFT_WRIST] = {0.24f, 0.06f, 0.0f};
+    p.world[LM_LEFT_INDEX] = {0.24f, 0.14f, 0.0f};
+    p.world[LM_RIGHT_ELBOW] = {-0.22f, -0.22f, 0.0f};
+    p.world[LM_RIGHT_WRIST] = {-0.24f, 0.06f, 0.0f};
+    p.world[LM_RIGHT_INDEX] = {-0.24f, 0.14f, 0.0f};
+    p.world[LM_LEFT_KNEE] = {0.10f, 0.44f, 0.0f};
+    p.world[LM_LEFT_ANKLE] = {0.10f, 0.86f, 0.0f};
+    p.world[LM_LEFT_HEEL] = {0.10f, 0.90f, 0.05f};
+    p.world[LM_LEFT_FOOT_INDEX] = {0.10f, 0.90f, -0.12f};
+    p.world[LM_RIGHT_KNEE] = {-0.10f, 0.44f, 0.0f};
+    p.world[LM_RIGHT_ANKLE] = {-0.10f, 0.86f, 0.0f};
+    p.world[LM_RIGHT_HEEL] = {-0.10f, 0.90f, 0.05f};
+    p.world[LM_RIGHT_FOOT_INDEX] = {-0.10f, 0.90f, -0.12f};
     return p;
 }
 
@@ -206,8 +219,13 @@ JAW_TEST(mediapipe_anchors_sigmoid_nms_and_derotate) {
 }
 
 JAW_TEST(bone_solver_calibration_arm_raise_and_nan_safety) {
-    BoneSolver solver;
+    // Facing camera uncalibrated pelvis must point forward (+X), not flipped 180 deg
+    BoneSolver uncal;
     PoseEstimate neutral = make_neutral_pose();
+    SolvedPose solved_uncal = uncal.solve(neutral, 1.0f / 60.0f);
+    JAW_NEAR(std::fabs(solved_uncal.bone_rotations[BONE_PELVIS].w), 1.0f, 1e-3f);
+
+    BoneSolver solver;
     solver.calibrate_neutral(neutral);
     SolvedPose solved_neutral = solver.solve(neutral, 1.0f / 60.0f);
     JAW_CHECK(solved_neutral.valid);
@@ -217,8 +235,8 @@ JAW_TEST(bone_solver_calibration_arm_raise_and_nan_safety) {
 
     // Raise right arm forward (-Z in MediaPipe)
     PoseEstimate raised = neutral;
-    raised.world[LM_RIGHT_ELBOW] = {0.18f, -0.50f, -0.28f};
-    raised.world[LM_RIGHT_WRIST] = {0.18f, -0.50f, -0.56f};
+    raised.world[LM_RIGHT_ELBOW] = {-0.18f, -0.50f, -0.28f};
+    raised.world[LM_RIGHT_WRIST] = {-0.18f, -0.50f, -0.56f};
     SolvedPose solved_raised{};
     for (int i = 0; i < 30; ++i) {
         solved_raised = solver.solve(raised, 1.0f / 60.0f);
@@ -301,6 +319,17 @@ JAW_TEST(gait_detector_classifies_idle_walk_run_and_crouch) {
         m_crouch = g_crouch.update(p, i * dt, dt);
     }
     JAW_CHECK(m_crouch.action == ActionState::Crouch);
+
+    // Single weight shift crossing must NOT trigger Walk or Run
+    GaitDetector g_shift;
+    GaitMetrics m_shift{};
+    for (int i = 0; i < 8; ++i) {
+        PoseEstimate p = base;
+        p.world[LM_LEFT_ANKLE].y = (i < 4) ? 0.86f - 0.12f : 0.86f;
+        p.world[LM_RIGHT_ANKLE].y = (i < 4) ? 0.86f : 0.86f - 0.12f;
+        m_shift = g_shift.update(p, i * dt, dt);
+    }
+    JAW_CHECK(m_shift.action == ActionState::Idle);
 }
 
 JAW_TEST(udp_protocol_roundtrip_corruption_and_loopback) {
@@ -344,6 +373,17 @@ JAW_TEST(udp_protocol_roundtrip_corruption_and_loopback) {
         auto bad_magic = bytes;
         bad_magic[0] = 0x00u;
         JAW_CHECK(!decode_packet(bad_magic.data(), bad_magic.size(), decoded));
+
+        auto bad_ver = bytes;
+        bad_ver[4] = 99u;
+        uint32_t bad_ver_crc = compute_crc32(bad_ver.data(), sizeof(JawPosePacketV1) - sizeof(uint32_t));
+        std::memcpy(bad_ver.data() + sizeof(JawPosePacketV1) - sizeof(uint32_t), &bad_ver_crc, 4);
+        JAW_CHECK(!decode_packet(bad_ver.data(), bad_ver.size(), decoded));
+
+        JawPosePacketV1 bad_act = pkt;
+        bad_act.action = 200u;
+        auto bad_act_bytes = encode_packet(bad_act);
+        JAW_CHECK(!decode_packet(bad_act_bytes.data(), bad_act_bytes.size(), decoded));
     }
 
     const std::string json = format_packet_json(decoded);
@@ -365,6 +405,64 @@ JAW_TEST(udp_protocol_roundtrip_corruption_and_loopback) {
     JawPosePacketV1 rx_pkt{};
     JAW_CHECK(decode_packet(rx_buf.data(), rx_buf.size(), rx_pkt));
     JAW_CHECK(rx_pkt.seq == 42u);
+}
+
+JAW_TEST(logger_writes_ring_and_file) {
+    auto& log = Logger::instance();
+    log.clear_recent();
+    const std::string path = "test_jaw_temp.log";
+    log.configure_file(path, 8192);
+    log.info("TEST", "hello logger");
+    log.warn("TEST", "warning line");
+    const auto lines = log.recent_lines(10);
+    JAW_CHECK(lines.size() == 2);
+    if (lines.size() == 2) {
+        JAW_CHECK(lines[0].find("[INFO] [TEST] hello logger") != std::string::npos);
+        JAW_CHECK(lines[1].find("[WARN] [TEST] warning line") != std::string::npos);
+    }
+    log.configure_file("", 8192);
+    std::remove(path.c_str());
+}
+
+JAW_TEST(tracking_stabilizer_hysteresis_and_grace_hold) {
+    StabilizerConfig cfg;
+    cfg.acquire_conf = 0.50f;
+    cfg.maintain_conf = 0.28f;
+    cfg.max_grace_frames = 4;
+    cfg.max_roi_miss_frames = 6;
+    TrackingStabilizer stab(cfg);
+
+    // Below acquire threshold -> stays Searching
+    PoseEstimate low = make_neutral_pose();
+    low.confidence = 0.35f;
+    TrackStatus st = TrackStatus::Searching;
+    PoseEstimate out = stab.update(low, 640, 480, &st);
+    JAW_CHECK(!out.valid);
+    JAW_CHECK(st == TrackStatus::Searching);
+
+    // Above acquire -> Acquired, maintains down to 0.28
+    PoseEstimate good = make_neutral_pose();
+    good.confidence = 0.80f;
+    out = stab.update(good, 640, 480, &st);
+    JAW_CHECK(out.valid);
+    JAW_CHECK(st == TrackStatus::Acquired);
+    JAW_NEAR(stab.active_conf_threshold(), 0.28f, 1e-4f);
+
+    // Dips to 0.35 (above maintain 0.28) -> keeps Tracking
+    out = stab.update(low, 640, 480, &st);
+    JAW_CHECK(out.valid);
+    JAW_CHECK(st == TrackStatus::Tracking);
+
+    // Drops completely -> GraceHold for 4 frames, then Lost
+    PoseEstimate lost_raw{};
+    for (int i = 0; i < 4; ++i) {
+        out = stab.update(lost_raw, 640, 480, &st);
+        JAW_CHECK(out.valid);
+        JAW_CHECK(st == TrackStatus::GraceHold);
+    }
+    out = stab.update(lost_raw, 640, 480, &st);
+    JAW_CHECK(!out.valid);
+    JAW_CHECK(st == TrackStatus::Lost);
 }
 
 int main() {

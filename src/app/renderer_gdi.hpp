@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/viewport3d.hpp"
 #include "engine/tracking_pipeline.hpp"
 
 #include <windows.h>
@@ -13,7 +14,10 @@ public:
     RendererGDI(const RendererGDI&) = delete;
     RendererGDI& operator=(const RendererGDI&) = delete;
 
-    void render(HDC target_dc, const RECT& client_rect, const UiSnapshot& snap, int side_panel_width);
+    void render(HDC target_dc, const RECT& client_rect, const UiSnapshot& snap, int side_panel_width, float dt_sec);
+
+    Viewport3D& viewport3d() { return viewport3d_; }
+    RECT last_viewport3d_rect() const { return last_vp3d_rect_; }
 
 private:
     void ensure_backbuffer(HDC ref_dc, int width, int height);
@@ -24,6 +28,9 @@ private:
     HBITMAP old_bmp_ = nullptr;
     int buf_w_ = 0;
     int buf_h_ = 0;
+
+    Viewport3D viewport3d_;
+    RECT last_vp3d_rect_{};
 
     HFONT font_title_ = nullptr;
     HFONT font_body_ = nullptr;

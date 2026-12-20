@@ -8,6 +8,9 @@ namespace jaw {
 namespace {
 
 inline float sample_bilinear_zero(const uint8_t* rgb, int w, int h, float x, float y, int c) {
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        return 0.0f;
+    }
     if (x < 0.0f || y < 0.0f || x > static_cast<float>(w - 1) || y > static_cast<float>(h - 1)) {
         if (x < -0.5f || y < -0.5f || x > static_cast<float>(w) - 0.5f ||
             y > static_cast<float>(h) - 0.5f) {
@@ -49,17 +52,16 @@ LetterboxResult letterbox_rgb_nchw_normalized(
 
     const float scale = std::min(static_cast<float>(dst_w) / static_cast<float>(src_w),
                                  static_cast<float>(dst_h) / static_cast<float>(src_h));
-    const int resized_w = std::max(1, static_cast<int>(static_cast<float>(src_w) * scale));
-    const int resized_h = std::max(1, static_cast<int>(static_cast<float>(src_h) * scale));
+    const int resized_w = std::max(1, static_cast<int>(std::lround(static_cast<float>(src_w) * scale)));
+    const int resized_h = std::max(1, static_cast<int>(std::lround(static_cast<float>(src_h) * scale)));
     const int pad_left = (dst_w - resized_w) / 2;
     const int pad_top = (dst_h - resized_h) / 2;
 
+    const size_t plane_size = static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h);
     out.scale = scale;
     out.pad_x = static_cast<float>(pad_left) / scale;
     out.pad_y = static_cast<float>(pad_top) / scale;
-    out.data.assign(static_cast<size_t>(3 * dst_w * dst_h), signed_range ? -1.0f : 0.0f);
-
-    const size_t plane_size = static_cast<size_t>(dst_w * dst_h);
+    out.data.assign(plane_size * 3u, signed_range ? -1.0f : 0.0f);
     const float inv_255 = 1.0f / 255.0f;
 
     for (int dy = 0; dy < resized_h; ++dy) {

@@ -11,11 +11,13 @@ enable_testing()
 # jaw_core: platform-independent C++17 tracking math, decoding, and protocol
 # ----------------------------------------------------------------------------
 set(JAW_CORE_SOURCES
+    src/core/logger.cpp
     src/core/one_euro_filter.cpp
     src/core/image_ops.cpp
     src/core/mediapipe_decode.cpp
     src/core/bone_solver.cpp
     src/core/gait_detector.cpp
+    src/core/tracking_stabilizer.cpp
     src/core/udp_protocol.cpp
     src/core/signal_sender.cpp
 )
@@ -97,8 +99,10 @@ if(JAW_BUILD_APP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/onnx_pose_en
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/main_win32.cpp")
+        set_source_files_properties(assets/jaw.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/jaw.ico")
         add_executable(jaw WIN32
             src/app/renderer_gdi.cpp
+            src/app/viewport3d.cpp
             src/app/main_win32.cpp
             assets/jaw.rc
         )

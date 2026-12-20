@@ -2,6 +2,7 @@
 
 #include "core/mediapipe_decode.hpp"
 #include "core/pose_types.hpp"
+#include "core/tracking_stabilizer.hpp"
 
 #include <cstdint>
 #include <string>
@@ -12,7 +13,11 @@ namespace jaw {
 struct InferenceStats {
     float detect_ms = 0.0f;
     float pose_ms = 0.0f;
+    float det_score = 0.0f;
+    float raw_pose_conf = 0.0f;
     bool used_detector = false;
+    bool used_center_fallback = false;
+    TrackStatus track_status = TrackStatus::Searching;
     PoseRoi roi{};
 };
 
@@ -71,8 +76,7 @@ private:
     std::string model_summary_;
 
     std::vector<Vec2> anchors_;
-    bool has_prev_roi_ = false;
-    PoseRoi prev_roi_{};
+    TrackingStabilizer stabilizer_;
     int frames_since_detect_ = 0;
 
     SessionState* state_ = nullptr;

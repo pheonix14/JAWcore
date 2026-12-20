@@ -10,6 +10,7 @@ namespace {
 
 constexpr float kWindowSec = 1.4f;
 constexpr float kMinHoldSec = 0.18f;
+constexpr float kMinCrossingGapSec = 0.15f;
 
 float estimate_cadence_hz(const std::vector<float>& times, const std::vector<float>& signal, float deadzone) {
     std::vector<float> crossing_times;
@@ -23,14 +24,15 @@ float estimate_cadence_hz(const std::vector<float>& times, const std::vector<flo
         else if (v < -deadzone) sign = -1;
         if (sign != 0) {
             if (last_sign != 0 && sign != last_sign) {
-                // Linearly interpolate exact zero-crossing time for smooth cadence estimation
                 const float denom = v - last_v;
                 float cross_t = times[i];
                 if (std::fabs(denom) > 1e-6f) {
                     const float frac = std::clamp(-last_v / denom, 0.0f, 1.0f);
                     cross_t = last_t + frac * (times[i] - last_t);
                 }
-                crossing_times.push_back(cross_t);
+                if (crossing_times.empty() || (cross_t - crossing_times.back()) >= kMinCrossingGapSec) {
+                    crossing_times.push_back(cross_t);
+                }
             }
             last_sign = sign;
             last_t = times[i];
@@ -42,10 +44,6 @@ float estimate_cadence_hz(const std::vector<float>& times, const std::vector<flo
         if (elapsed > 0.1f) {
             return static_cast<float>(crossing_times.size() - 1) / elapsed;
         }
-    }
-    if (crossing_times.size() == 1 && times.size() >= 2) {
-        const float span = std::max(0.25f, times.back() - times.front());
-        return 1.0f / span;
     }
     return 0.0f;
 }
@@ -89,6 +87,16 @@ void GaitDetector::set_baseline_leg_span(float leg_span_m) {
 GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, float dt) {
     GaitMetrics out;
     if (!pose.valid || !std::isfinite(timestamp_sec) || !std::isfinite(dt)) {
+        // Decay smoothly on invalid frames instead of emitting abrupt 1-frame IDLE snaps
+        smoothed_speed_ *= 0.85f;
+        smoothed_cadence_ *= 0.85f;
+        if (smoothed_speed_ < 0.02f) {
+            smoothed_speed_ = 0.0f;
+            current_action_ = ActionState::Idle;
+        }
+        out.action = current_action_;
+        out.speed = smoothed_speed_;
+        out.cadence_hz = smoothed_cadence_;
         return out;
     }
 
@@ -103,10 +111,23 @@ GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, 
 
     const Vec3 shoulder_lr = pose.world[LM_RIGHT_SHOULDER] - pose.world[LM_LEFT_SHOULDER];
     if (is_finite(shoulder_lr)) {
+        // Facing camera: right shoulder is viewer-left (-x_mp), left shoulder is viewer-right (+x_mp)
         out.facing_yaw_deg = std::clamp(
-            std::atan2(-shoulder_lr.z, std::max(0.05f, std::fabs(shoulder_lr.x))) * (180.0f / kPi),
+            std::atan2(shoulder_lr.z, std::max(0.05f, std::fabs(shoulder_lr.x))) * (180.0f / kPi),
             -90.0f, 90.0f);
     }
+
+    const bool legs_visible =
+        pose.screen[LM_LEFT_HIP].visibility >= 0.4f &&
+        pose.screen[LM_RIGHT_HIP].visibility >= 0.4f &&
+        pose.screen[LM_LEFT_KNEE].visibility >= 0.4f &&
+        pose.screen[LM_RIGHT_KNEE].visibility >= 0.4f &&
+        pose.screen[LM_LEFT_ANKLE].visibility >= 0.4f &&
+        pose.screen[LM_RIGHT_ANKLE].visibility >= 0.4f;
+
+    const bool arms_visible =
+        pose.screen[LM_LEFT_WRIST].visibility >= 0.35f &&
+        pose.screen[LM_RIGHT_WRIST].visibility >= 0.35f;
 
     const float left_leg_span = pose.world[LM_LEFT_ANKLE].y - pose.world[LM_LEFT_HIP].y;
     const float right_leg_span = pose.world[LM_RIGHT_ANKLE].y - pose.world[LM_RIGHT_HIP].y;
@@ -121,8 +142,8 @@ GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, 
         pose.world[LM_RIGHT_HIP], pose.world[LM_RIGHT_KNEE], pose.world[LM_RIGHT_ANKLE]);
     const float avg_knee_deg = 0.5f * (left_knee_deg + right_knee_deg);
 
-    // Only auto-set baseline from a mostly straight standing pose
-    if (!has_baseline_ && avg_leg_span > 0.65f && avg_knee_deg > 155.0f) {
+    // Auto-set baseline from a straight standing pose (supports shorter users >= 0.50m leg span)
+    if (!has_baseline_ && legs_visible && avg_leg_span > 0.50f && avg_knee_deg > 155.0f) {
         baseline_leg_span_ = avg_leg_span;
         has_baseline_ = true;
     }
@@ -146,14 +167,15 @@ GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, 
         window_.pop_front();
     }
 
-    const bool legs_visible =
-        pose.screen[LM_LEFT_ANKLE].visibility >= 0.4f &&
-        pose.screen[LM_RIGHT_ANKLE].visibility >= 0.4f;
-
     float cadence_hz = 0.0f;
     float motion_rms = 0.0f;
     float avg_hip_drop = 0.0f;
-    float jump_vel = 0.0f;
+    float jump_vel_norm = 0.0f;
+
+    const float torso_px = std::max(
+        40.0f,
+        std::fabs(0.5f * (pose.screen[LM_LEFT_HIP].y + pose.screen[LM_RIGHT_HIP].y) -
+                  0.5f * (pose.screen[LM_LEFT_SHOULDER].y + pose.screen[LM_RIGHT_SHOULDER].y)));
 
     if (window_.size() >= 6) {
         std::vector<float> times;
@@ -178,7 +200,7 @@ GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, 
         if (legs_visible && leg_rms >= 0.04f) {
             cadence_hz = leg_cad;
             motion_rms = std::max(leg_rms, arm_rms * 0.85f);
-        } else {
+        } else if (arms_visible) {
             // Laptop-webcam fallback: arms pumping drives walk/run detection
             cadence_hz = arm_cad;
             motion_rms = arm_rms;
@@ -187,7 +209,8 @@ GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, 
         const Sample& recent = window_.back();
         const Sample& prev = window_[window_.size() - 5];
         const float dt_jump = std::max(0.05f, recent.t - prev.t);
-        jump_vel = (prev.hip_screen_y - recent.hip_screen_y) / dt_jump;
+        const float raw_jump_vel = (prev.hip_screen_y - recent.hip_screen_y) / dt_jump;
+        jump_vel_norm = raw_jump_vel / torso_px; // torso-heights per second
     }
 
     ActionState candidate = ActionState::Idle;
@@ -195,7 +218,7 @@ GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, 
 
     const bool knees_bent_crouch = legs_visible && (avg_knee_deg < 135.0f || avg_hip_drop > 0.22f);
 
-    if (jump_vel > 180.0f && avg_hip_drop < 0.10f) {
+    if (jump_vel_norm > 1.4f && avg_hip_drop < 0.10f) {
         candidate = ActionState::Jump;
         target_speed = 0.60f;
     } else if (knees_bent_crouch && cadence_hz < 1.2f) {
@@ -214,7 +237,7 @@ GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, 
     } else {
         candidate = ActionState::Idle;
         target_speed = 0.0f;
-        if (avg_leg_span > 0.65f && avg_knee_deg > 155.0f && std::fabs(avg_hip_drop) < 0.12f) {
+        if (legs_visible && avg_leg_span > 0.50f && avg_knee_deg > 155.0f && std::fabs(avg_hip_drop) < 0.12f) {
             baseline_leg_span_ = baseline_leg_span_ * 0.99f + avg_leg_span * 0.01f;
         }
     }

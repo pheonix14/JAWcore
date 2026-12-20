@@ -1,6 +1,7 @@
 #include "engine/onnx_pose_engine.hpp"
 
 #include "core/image_ops.hpp"
+#include "core/logger.hpp"
 
 #include <onnxruntime_c_api.h>
 
@@ -211,14 +212,14 @@ std::vector<float> nhwc_to_nchw(const std::vector<float>& nhwc, int h, int w) {
 }
 
 bool try_enable_dml(const OrtApi* ort, OrtSessionOptions* opts, std::string& ep_label) {
-    OrtStatus* st = ort->SetSessionExecutionMode(opts, ORT_SEQUENTIAL);
-    if (st) ort->ReleaseStatus(st);
-    st = ort->DisableMemPattern(opts);
-    if (st) ort->ReleaseStatus(st);
-
     const JawOrtDmlApiPrefix* dml_api = nullptr;
-    st = ort->GetExecutionProviderApi("DML", ORT_API_VERSION, reinterpret_cast<const void**>(&dml_api));
+    OrtStatus* st = ort->GetExecutionProviderApi("DML", ORT_API_VERSION, reinterpret_cast<const void**>(&dml_api));
     if (!st && dml_api) {
+        OrtStatus* sm = ort->SetSessionExecutionMode(opts, ORT_SEQUENTIAL);
+        if (sm) ort->ReleaseStatus(sm);
+        OrtStatus* mp = ort->DisableMemPattern(opts);
+        if (mp) ort->ReleaseStatus(mp);
+
         if (dml_api->SessionOptionsAppendExecutionProvider_DML2) {
             JawDmlDeviceOptions dev_opts{1, 1u}; // HighPerformance, Gpu
             OrtStatus* st2 = dml_api->SessionOptionsAppendExecutionProvider_DML2(opts, &dev_opts);
@@ -287,7 +288,7 @@ OnnxPoseEngine::~OnnxPoseEngine() {
 }
 
 void OnnxPoseEngine::reset_tracking() {
-    has_prev_roi_ = false;
+    stabilizer_.reset();
     frames_since_detect_ = 0;
 }
 
@@ -509,7 +510,7 @@ bool OnnxPoseEngine::run_person_detector(
     bool found = false;
     if (regressors && scores) {
         auto dets = decode_person_detections(
-            regressors, scores, 2254, width, height, lb.pad_x, lb.pad_y, 0.5f, 0.3f, anchors_);
+            regressors, scores, 2254, width, height, lb.pad_x, lb.pad_y, 0.40f, 0.3f, anchors_);
         if (!dets.empty()) {
             out_best = dets[0];
             found = true;
@@ -612,7 +613,8 @@ PoseEstimate OnnxPoseEngine::run_pose_estimator(
 
     PoseEstimate est;
     if (raw_lm && raw_world && raw_conf_ptr) {
-        est = decode_pose_landmarks(raw_lm, raw_conf_ptr[0], raw_world, roi, width, height, 0.50f);
+        // Use hysteresis floor so TrackingStabilizer decides acquire vs maintain cleanly.
+        est = decode_pose_landmarks(raw_lm, raw_conf_ptr[0], raw_world, roi, width, height, 0.05f);
     }
 
     for (auto* v : outs) {
@@ -645,45 +647,63 @@ PoseEstimate OnnxPoseEngine::infer(
         return {};
     }
 
+    const float needed_conf = stabilizer_.active_conf_threshold();
     PoseRoi roi{};
-    if (!has_prev_roi_ || frames_since_detect_ > 180) {
+    bool need_detect = !stabilizer_.has_roi() || frames_since_detect_ > 600;
+
+    if (need_detect) {
         PersonDetection best{};
         stats.used_detector = true;
-        if (!run_person_detector(rgb24, width, height, best, stats.detect_ms)) {
-            has_prev_roi_ = false;
-            if (out_stats) *out_stats = stats;
-            return {};
+        if (run_person_detector(rgb24, width, height, best, stats.detect_ms)) {
+            stats.det_score = best.score;
+            roi = roi_from_person(best, 1.25f);
+            stabilizer_.seed_roi(roi, width, height);
+            roi = stabilizer_.current_roi();
+            frames_since_detect_ = 0;
+        } else if (stabilizer_.has_roi()) {
+            // Keep existing ROI if detector missed during periodic refresh
+            roi = stabilizer_.current_roi();
+            frames_since_detect_ = 0;
+        } else {
+            // Fallback for close-up laptop webcams where person detector misses upper body
+            stats.used_center_fallback = true;
+            roi = {static_cast<float>(width) * 0.5f,
+                   static_cast<float>(height) * 0.5f,
+                   static_cast<float>(std::max(width, height)) * 1.05f,
+                   0.0f};
         }
-        roi = roi_from_person(best, 1.0f);
-        frames_since_detect_ = 0;
     } else {
-        roi = prev_roi_;
+        roi = stabilizer_.current_roi();
         ++frames_since_detect_;
     }
 
     stats.roi = roi;
-    PoseEstimate est = run_pose_estimator(rgb24, width, height, roi, stats.pose_ms);
-    if (!est.valid && !stats.used_detector) {
-        // Tracking lost -> re-acquire using person detector once on the same frame
+    PoseEstimate raw = run_pose_estimator(rgb24, width, height, roi, stats.pose_ms);
+    stats.raw_pose_conf = raw.confidence;
+
+    // If tracking ROI produced low confidence and we didn't just run the detector, try re-detecting once
+    if ((!raw.valid || raw.confidence < needed_conf) && !stats.used_detector) {
         PersonDetection best{};
         stats.used_detector = true;
         if (run_person_detector(rgb24, width, height, best, stats.detect_ms)) {
-            roi = roi_from_person(best, 1.0f);
-            stats.roi = roi;
-            est = run_pose_estimator(rgb24, width, height, roi, stats.pose_ms);
-            frames_since_detect_ = 0;
+            stats.det_score = best.score;
+            const PoseRoi det_roi = roi_from_person(best, 1.25f);
+            float retry_ms = 0.0f;
+            PoseEstimate retry = run_pose_estimator(rgb24, width, height, det_roi, retry_ms);
+            stats.pose_ms += retry_ms;
+            if (retry.valid && retry.confidence > raw.confidence) {
+                raw = retry;
+                stats.raw_pose_conf = retry.confidence;
+                stats.roi = det_roi;
+                stabilizer_.seed_roi(det_roi, width, height);
+                frames_since_detect_ = 0;
+            }
         }
     }
 
-    if (est.valid) {
-        prev_roi_ = roi_from_landmarks(est, 1.25f);
-        has_prev_roi_ = true;
-    } else {
-        has_prev_roi_ = false;
-    }
-
+    PoseEstimate stable = stabilizer_.update(raw, width, height, &stats.track_status);
     if (out_stats) *out_stats = stats;
-    return est;
+    return stable;
 }
 
 } // namespace jaw

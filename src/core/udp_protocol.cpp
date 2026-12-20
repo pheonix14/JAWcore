@@ -39,7 +39,7 @@ uint32_t compute_crc32(const uint8_t* data, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         crc ^= static_cast<uint32_t>(data[i]);
         for (int bit = 0; bit < 8; ++bit) {
-            const uint32_t mask = -(crc & 1u);
+            const uint32_t mask = (crc & 1u) ? 0xFFFFFFFFu : 0u;
             crc = (crc >> 1) ^ (0xEDB88320u & mask);
         }
     }
@@ -88,6 +88,25 @@ std::vector<uint8_t> encode_packet(const JawPosePacketV1& pkt) {
     JawPosePacketV1 copy = pkt;
     copy.magic = kJawPacketMagic;
     copy.version = kJawPacketVersion;
+    copy.confidence = clean_float(copy.confidence, 0.0f);
+    copy.speed = clean_float(copy.speed, 0.0f);
+    copy.cadence_hz = clean_float(copy.cadence_hz, 0.0f);
+    copy.torso_lean_deg = clean_float(copy.torso_lean_deg, 0.0f);
+    copy.facing_yaw_deg = clean_float(copy.facing_yaw_deg, 0.0f);
+    for (int b = 0; b < kNumSolvedBones; ++b) {
+        if (!std::isfinite(copy.bone_quats[b][0]) || !std::isfinite(copy.bone_quats[b][1]) ||
+            !std::isfinite(copy.bone_quats[b][2]) || !std::isfinite(copy.bone_quats[b][3])) {
+            copy.bone_quats[b][0] = 1.0f;
+            copy.bone_quats[b][1] = 0.0f;
+            copy.bone_quats[b][2] = 0.0f;
+            copy.bone_quats[b][3] = 0.0f;
+        }
+    }
+    for (int i = 0; i < kNumPoseLandmarks; ++i) {
+        copy.world_ue[i][0] = clean_float(copy.world_ue[i][0], 0.0f);
+        copy.world_ue[i][1] = clean_float(copy.world_ue[i][1], 0.0f);
+        copy.world_ue[i][2] = clean_float(copy.world_ue[i][2], 0.0f);
+    }
     const size_t crc_len = sizeof(JawPosePacketV1) - sizeof(uint32_t);
     copy.crc32 = compute_crc32(reinterpret_cast<const uint8_t*>(&copy), crc_len);
 
@@ -103,6 +122,9 @@ bool decode_packet(const uint8_t* data, size_t len, JawPosePacketV1& out_pkt) {
     JawPosePacketV1 tmp{};
     std::memcpy(&tmp, data, sizeof(JawPosePacketV1));
     if (tmp.magic != kJawPacketMagic || tmp.version != kJawPacketVersion) {
+        return false;
+    }
+    if (tmp.action > static_cast<uint8_t>(ActionState::Jump)) {
         return false;
     }
     const size_t crc_len = sizeof(JawPosePacketV1) - sizeof(uint32_t);

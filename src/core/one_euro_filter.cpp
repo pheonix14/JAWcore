@@ -1,5 +1,6 @@
 #include "core/one_euro_filter.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace jaw {
@@ -7,10 +8,13 @@ namespace jaw {
 namespace {
 
 float smoothing_factor(float cutoff_hz, float dt) {
-    if (!std::isfinite(cutoff_hz) || cutoff_hz <= 0.0f || dt <= 0.0f) {
+    if (!std::isfinite(cutoff_hz) || cutoff_hz <= 0.0f || !std::isfinite(dt) || dt <= 0.0f) {
         return 1.0f;
     }
     const float r = 2.0f * kPi * cutoff_hz * dt;
+    if (!std::isfinite(r)) {
+        return 1.0f;
+    }
     return r / (r + 1.0f);
 }
 
@@ -39,13 +43,16 @@ float OneEuroFilter::update(float value, float dt) {
         return x_prev_;
     }
 
-    const float dx = (value - x_prev_) / dt;
+    const float dx = std::clamp((value - x_prev_) / dt, -1e6f, 1e6f);
     const float a_d = smoothing_factor(d_cutoff_, dt);
     const float edx = dx_prev_ + a_d * (dx - dx_prev_);
 
     const float cutoff = min_cutoff_ + beta_ * std::fabs(edx);
     const float a = smoothing_factor(cutoff, dt);
     const float x = x_prev_ + a * (value - x_prev_);
+    if (!std::isfinite(x) || !std::isfinite(edx)) {
+        return x_prev_;
+    }
 
     x_prev_ = x;
     dx_prev_ = edx;

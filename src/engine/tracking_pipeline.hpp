@@ -4,6 +4,7 @@
 #include "core/gait_detector.hpp"
 #include "core/pose_types.hpp"
 #include "core/signal_sender.hpp"
+#include "core/tracking_stabilizer.hpp"
 #include "core/udp_protocol.hpp"
 #include "engine/camera_mf.hpp"
 #include "engine/onnx_pose_engine.hpp"
@@ -34,6 +35,8 @@ struct UiSnapshot {
     PoseEstimate raw_pose{};
     SolvedPose solved{};
     PoseRoi roi{};
+    TrackStatus track_status = TrackStatus::Searching;
+    float raw_pose_conf = 0.0f;
     bool used_detector = false;
     float fps = 0.0f;
     float infer_ms = 0.0f;

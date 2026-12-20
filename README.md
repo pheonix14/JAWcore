@@ -5,7 +5,7 @@ Native Windows C++17 real-time full-body tracking desktop application that reads
 No web app, no Electron, no Python runtime, and no emojis.
 
 ## What Phase 1 Includes
-- `jaw.exe`: Native Win32 GUI application with embedded custom icon (`assets/jaw.ico`), live Media Foundation webcam view, real-time 2D skeleton overlay, person bounding box, action state badge (`IDLE`, `WALK`, `RUN`, `CROUCH`, `JUMP`), movement speed meter, FPS/latency telemetry, calibration button, mirror preview toggle, optional JSON debug display, and live UDP sender (`127.0.0.1:11236`).
+- `jaw.exe`: Native Win32 GUI application with embedded custom icon (`assets/jaw.ico`), live Media Foundation webcam view with confidence-colored 2D skeleton overlay, interactive 3D articulated mannequin viewport (drag to orbit, wheel to zoom, double-click to reset, scrolling treadmill floor proportional to detected walk/run speed), hysteresis + grace-hold tracking stabilizer to eliminate on/off detection flicker, timestamped file + live UI logger (`build\logs\jaw.log` with `Open Log` and `Clear` buttons), action badge (`IDLE`, `WALK`, `RUN`, `CROUCH`, `JUMP`), 15-frame averaged neutral pose calibration, mirror preview toggle, and live UDP sender (`127.0.0.1:11236`).
 - `jaw_monitor.exe`: Console UDP signal inspector that binds to `127.0.0.1:<port>` and decodes/prints live `JawPosePacketV1` packets.
 - `jaw_tests.exe`: Unit test suite covering math, One-Euro filtering, image preprocessing, BlazePose SSD anchor/landmark decoding, bone solver calibration + NaN safety, gait detection, CRC32 UDP protocol validation, and Winsock2 loopback round-trip.
 
@@ -56,7 +56,7 @@ Little-endian, packed struct (size < 1200 bytes, IEEE CRC32 protected, default `
 - `action`: `0=IDLE, 1=WALK, 2=RUN, 3=CROUCH, 4=JUMP`
 - `speed`: normalized locomotion speed `[0.0, 1.0]`
 - `cadence_hz`, `torso_lean_deg`, `facing_yaw_deg`
-- `bone_quats[15][4]`: `(w, x, y, z)` in Unreal Engine left-handed Z-up convention for `pelvis`, `spine_02`, `head`, `upperarm_l/r`, `lowerarm_l/r`, `hand_l/r`, `thigh_l/r`, `calf_l/r`, `foot_l/r`
+- `bone_quats[15][4]`: **component-space segment orientations** `(w, x, y, z)` in Unreal Engine left-handed Z-up convention (`X`=forward toward camera, `Y`=character right, `Z`=up) for `pelvis`, `spine_02`, `head`, `upperarm_l/r`, `lowerarm_l/r`, `hand_l/r`, `thigh_l/r`, `calf_l/r`, `foot_l/r` (not parent-relative locals)
 - `world_ue[33][3]`: 33 metric world landmarks in Unreal Engine left-handed Z-up convention
 - `crc32`: IEEE CRC32 over preceding bytes
 

@@ -183,11 +183,12 @@ inline Quat quat_nlerp(const Quat& a_raw, const Quat& b_raw, float t) {
     });
 }
 
-// Converts MediaPipe right-handed Y-down (x=right, y=down, z=out-of-screen-away)
-// into Unreal Engine left-handed Z-up (X=forward, Y=right, Z=up).
+// Converts MediaPipe right-handed Y-down (x=viewer-right, y=down, z=away-from-camera)
+// into Unreal Engine left-handed Z-up (X=forward-toward-camera, Y=character-right, Z=up).
+// Determinant is -1, matching the right-handed to left-handed basis change.
 inline Vec3 mp_to_ue(const Vec3& p) {
     if (!is_finite(p)) return Vec3{};
-    return {-p.z, p.x, -p.y};
+    return {-p.z, -p.x, -p.y};
 }
 
 } // namespace jaw

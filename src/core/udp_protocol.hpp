@@ -29,7 +29,9 @@ struct JawPosePacketV1 {
     float cadence_hz = 0.0f;
     float torso_lean_deg = 0.0f;
     float facing_yaw_deg = 0.0f;
-    float bone_quats[kNumSolvedBones][4]{}; // w, x, y, z (UE left-handed Z-up)
+    // Component-space bone segment orientations (w, x, y, z) in UE left-handed Z-up.
+    // NOT parent-relative locals; Phase 2 Live Link maps these directly without double-rotating children.
+    float bone_quats[kNumSolvedBones][4]{};
     float world_ue[kNumPoseLandmarks][3]{}; // x, y, z (meters, UE left-handed Z-up)
     uint32_t crc32 = 0;
 };

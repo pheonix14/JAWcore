@@ -155,28 +155,41 @@ PoseRoi roi_from_landmarks(const PoseEstimate& prev, float enlarge) {
         0.5f * (prev.screen[LM_LEFT_SHOULDER].y + prev.screen[LM_RIGHT_SHOULDER].y)
     };
 
-    float min_x = prev.screen[0].x;
-    float max_x = prev.screen[0].x;
-    float min_y = prev.screen[0].y;
-    float max_y = prev.screen[0].y;
+    float min_x = 1e9f;
+    float max_x = -1e9f;
+    float min_y = 1e9f;
+    float max_y = -1e9f;
+    int used = 0;
     for (int i = 0; i < kNumPoseLandmarks; ++i) {
-        if (prev.screen[i].visibility < 0.25f) continue;
-        min_x = std::min(min_x, prev.screen[i].x);
-        max_x = std::max(max_x, prev.screen[i].x);
-        min_y = std::min(min_y, prev.screen[i].y);
-        max_y = std::max(max_y, prev.screen[i].y);
+        const auto& lm = prev.screen[static_cast<size_t>(i)];
+        if (lm.visibility < 0.35f || !std::isfinite(lm.x) || !std::isfinite(lm.y)) continue;
+        min_x = std::min(min_x, lm.x);
+        max_x = std::max(max_x, lm.x);
+        min_y = std::min(min_y, lm.y);
+        max_y = std::max(max_y, lm.y);
+        ++used;
+    }
+
+    if (used < 3) {
+        const float torso = std::max(40.0f, length(mid_shoulder - mid_hip));
+        return {mid_hip.x, mid_hip.y, torso * 3.0f * enlarge, 0.0f};
     }
 
     const float span_x = max_x - min_x;
     const float span_y = max_y - min_y;
     const float torso_len = length(mid_shoulder - mid_hip);
-    const float size_px = std::max({span_x, span_y, torso_len * 2.6f, 64.0f}) * enlarge;
-    const float radians = kPi * 0.5f - std::atan2(-(mid_shoulder.y - mid_hip.y), mid_shoulder.x - mid_hip.x);
+    const float size_px = std::max({span_x, span_y, torso_len * 2.8f, 128.0f}) * enlarge;
+    // Only tilt ROI slightly when torso is well-separated; avoid spinning on noisy close-ups
+    float angle = 0.0f;
+    if (torso_len > 30.0f) {
+        const float radians = kPi * 0.5f - std::atan2(-(mid_shoulder.y - mid_hip.y), mid_shoulder.x - mid_hip.x);
+        angle = std::clamp(wrap_angle_pi(radians), -0.65f, 0.65f);
+    }
     return {
         0.5f * (min_x + max_x),
         0.5f * (min_y + max_y),
         size_px,
-        wrap_angle_pi(radians)
+        angle
     };
 }
 

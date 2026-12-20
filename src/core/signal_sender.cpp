@@ -1,7 +1,7 @@
 #include "core/signal_sender.hpp"
 
-#include <atomic>
 #include <cstring>
+#include <mutex>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -13,22 +13,28 @@ namespace jaw {
 namespace {
 
 #ifdef _WIN32
-std::atomic<int> g_wsa_refs{0};
+std::mutex g_wsa_mutex;
+int g_wsa_refs = 0;
 
 bool ensure_wsa() {
-    if (g_wsa_refs.fetch_add(1) == 0) {
+    std::lock_guard<std::mutex> lock(g_wsa_mutex);
+    if (g_wsa_refs == 0) {
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-            g_wsa_refs.fetch_sub(1);
             return false;
         }
     }
+    ++g_wsa_refs;
     return true;
 }
 
 void release_wsa() {
-    if (g_wsa_refs.fetch_sub(1) == 1) {
-        WSACleanup();
+    std::lock_guard<std::mutex> lock(g_wsa_mutex);
+    if (g_wsa_refs > 0) {
+        --g_wsa_refs;
+        if (g_wsa_refs == 0) {
+            WSACleanup();
+        }
     }
 }
 #endif

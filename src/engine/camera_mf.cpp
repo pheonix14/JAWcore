@@ -36,7 +36,7 @@ struct ComMfGuard {
     bool mf_ok = false;
     ComMfGuard() {
         const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        com_ok = SUCCEEDED(hr_com) || hr_com == RPC_E_CHANGED_MODE;
+        com_ok = SUCCEEDED(hr_com);
         mf_ok = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
     }
     ~ComMfGuard() {
@@ -282,9 +282,31 @@ bool CameraMF::read_frame(CameraFrame& out_frame, bool mirror_horizontal) {
         &ts,
         &sample);
 
-    if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+    if (FAILED(hr) || (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR))) {
         safe_release(sample);
+        if (flags & MF_SOURCE_READERF_ERROR) {
+            last_error_ = "Camera read error (device may be disconnected).";
+        }
         return false;
+    }
+    if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+        IMFMediaType* current = nullptr;
+        if (SUCCEEDED(impl_->reader->GetCurrentMediaType(
+                static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &current)) && current) {
+            UINT32 nw = 0, nh = 0;
+            MFGetAttributeSize(current, MF_MT_FRAME_SIZE, &nw, &nh);
+            UINT32 raw_stride = 0;
+            if (SUCCEEDED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride))) {
+                stride_ = static_cast<long>(static_cast<int32_t>(raw_stride));
+            } else {
+                stride_ = static_cast<long>(nw * 4);
+            }
+            if (nw > 0 && nh > 0) {
+                width_ = static_cast<int>(nw);
+                height_ = static_cast<int>(nh);
+            }
+            safe_release(current);
+        }
     }
     if (!sample) {
         return false;
@@ -304,19 +326,20 @@ bool CameraMF::read_frame(CameraFrame& out_frame, bool mirror_horizontal) {
         return false;
     }
 
+    bool copied = false;
     const int w = width_;
     const int h = height_;
     const long abs_stride = std::abs(stride_ != 0 ? stride_ : static_cast<long>(w * 4));
     const bool bottom_up = stride_ < 0;
-    if (cur_len >= static_cast<DWORD>(abs_stride * h)) {
+    if (w > 0 && h > 0 && cur_len >= static_cast<DWORD>(abs_stride * h)) {
         out_frame.width = w;
         out_frame.height = h;
-        out_frame.rgb24.resize(static_cast<size_t>(w * h * 3));
+        out_frame.rgb24.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
 
         for (int y = 0; y < h; ++y) {
             const int src_y = bottom_up ? (h - 1 - y) : y;
             const BYTE* row = data + static_cast<size_t>(src_y) * static_cast<size_t>(abs_stride);
-            uint8_t* dst = out_frame.rgb24.data() + static_cast<size_t>(y * w * 3);
+            uint8_t* dst = out_frame.rgb24.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
             for (int x = 0; x < w; ++x) {
                 const int sx = mirror_horizontal ? (w - 1 - x) : x;
                 // Windows RGB32 layout is B, G, R, X
@@ -325,12 +348,13 @@ bool CameraMF::read_frame(CameraFrame& out_frame, bool mirror_horizontal) {
                 dst[x * 3 + 2] = row[sx * 4 + 0];
             }
         }
+        copied = true;
     }
 
     buffer->Unlock();
     safe_release(buffer);
     safe_release(sample);
-    return !out_frame.rgb24.empty();
+    return copied;
 }
 
 } // namespace jaw
