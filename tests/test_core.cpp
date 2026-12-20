@@ -1,7 +1,10 @@
 #include "test_framework.hpp"
 
+#include "core/bone_solver.hpp"
+#include "core/gait_detector.hpp"
 #include "core/image_ops.hpp"
 #include "core/math_types.hpp"
+#include "core/mediapipe_decode.hpp"
 #include "core/one_euro_filter.hpp"
 #include "core/pose_types.hpp"
 
@@ -112,6 +115,190 @@ JAW_TEST(image_ops_letterbox_and_edge_padding) {
         // Bottom-right pixel maps inside image -> red (1.0f)
         JAW_NEAR(crop[(15 * 16 + 15) * 3 + 0], 1.0f, 1e-2f);
     }
+}
+
+static PoseEstimate make_neutral_pose() {
+    PoseEstimate p;
+    p.valid = true;
+    p.confidence = 0.95f;
+    for (int i = 0; i < kNumPoseLandmarks; ++i) {
+        p.screen[i].visibility = 0.95f;
+        p.screen[i].presence = 0.95f;
+    }
+    // MediaPipe coords: x=right, y=down, z=away (hip midpoint at 0,0,0)
+    p.world[LM_LEFT_HIP] = {-0.10f, 0.0f, 0.0f};
+    p.world[LM_RIGHT_HIP] = {0.10f, 0.0f, 0.0f};
+    p.world[LM_LEFT_SHOULDER] = {-0.18f, -0.50f, 0.0f};
+    p.world[LM_RIGHT_SHOULDER] = {0.18f, -0.50f, 0.0f};
+    p.world[LM_NOSE] = {0.0f, -0.68f, -0.05f};
+    p.world[LM_LEFT_EAR] = {-0.07f, -0.66f, 0.0f};
+    p.world[LM_RIGHT_EAR] = {0.07f, -0.66f, 0.0f};
+    p.world[LM_LEFT_ELBOW] = {-0.22f, -0.22f, 0.0f};
+    p.world[LM_LEFT_WRIST] = {-0.24f, 0.06f, 0.0f};
+    p.world[LM_LEFT_INDEX] = {-0.24f, 0.14f, 0.0f};
+    p.world[LM_RIGHT_ELBOW] = {0.22f, -0.22f, 0.0f};
+    p.world[LM_RIGHT_WRIST] = {0.24f, 0.06f, 0.0f};
+    p.world[LM_RIGHT_INDEX] = {0.24f, 0.14f, 0.0f};
+    p.world[LM_LEFT_KNEE] = {-0.10f, 0.44f, 0.0f};
+    p.world[LM_LEFT_ANKLE] = {-0.10f, 0.86f, 0.0f};
+    p.world[LM_LEFT_HEEL] = {-0.10f, 0.90f, 0.05f};
+    p.world[LM_LEFT_FOOT_INDEX] = {-0.10f, 0.90f, -0.12f};
+    p.world[LM_RIGHT_KNEE] = {0.10f, 0.44f, 0.0f};
+    p.world[LM_RIGHT_ANKLE] = {0.10f, 0.86f, 0.0f};
+    p.world[LM_RIGHT_HEEL] = {0.10f, 0.90f, 0.05f};
+    p.world[LM_RIGHT_FOOT_INDEX] = {0.10f, 0.90f, -0.12f};
+    return p;
+}
+
+JAW_TEST(mediapipe_anchors_sigmoid_nms_and_derotate) {
+    JAW_NEAR(safe_sigmoid(-1000.0f), 0.0f, 1e-6f);
+    JAW_NEAR(safe_sigmoid(1000.0f), 1.0f, 1e-6f);
+    JAW_CHECK(std::isfinite(safe_sigmoid(std::numeric_limits<float>::quiet_NaN())));
+
+    const auto anchors = generate_blazepose_anchors();
+    JAW_CHECK(anchors.size() == 2254);
+    if (anchors.size() == 2254) {
+        JAW_NEAR(anchors[0].x, 1.0f / 56.0f, 1e-5f);
+        JAW_NEAR(anchors[0].y, 1.0f / 56.0f, 1e-5f);
+        JAW_NEAR(anchors[1960].x, 1.0f / 14.0f, 1e-5f);
+        JAW_NEAR(anchors[1960].y, 1.0f / 14.0f, 1e-5f);
+    }
+
+    // Two overlapping detections + one separate detection -> NMS keeps 2
+    std::vector<float> regs(2254 * 12, 0.0f);
+    std::vector<float> scores(2254, -20.0f);
+    scores[10] = 5.0f;
+    regs[10 * 12 + 2] = 60.0f;
+    regs[10 * 12 + 3] = 60.0f;
+    scores[11] = 4.0f; // same anchor center -> overlaps strongly
+    regs[11 * 12 + 2] = 60.0f;
+    regs[11 * 12 + 3] = 60.0f;
+    scores[2250] = 3.0f; // distant anchor
+    regs[2250 * 12 + 2] = 30.0f;
+    regs[2250 * 12 + 3] = 30.0f;
+
+    auto dets = decode_person_detections(regs.data(), scores.data(), 2254, 640, 480, 0.0f, 28.0f, 0.5f, 0.3f, anchors);
+    JAW_CHECK(dets.size() == 2);
+
+    // Pose landmark de-rotation: center of ROI maps back to (roi.cx, roi.cy)
+    std::vector<float> raw_lm(195, 0.0f);
+    std::vector<float> raw_world(117, 0.0f);
+    raw_lm[0] = 128.0f; // x center
+    raw_lm[1] = 128.0f; // y center
+    raw_lm[2] = 0.0f;
+    raw_lm[3] = 10.0f;  // high visibility logit
+    raw_lm[4] = 10.0f;
+    // Landmark 11 offset right by 64px in rotated ROI
+    raw_lm[11 * 5 + 0] = 192.0f;
+    raw_lm[11 * 5 + 1] = 128.0f;
+    raw_lm[11 * 5 + 3] = 10.0f;
+    raw_lm[11 * 5 + 4] = 10.0f;
+    PoseRoi roi{320.0f, 240.0f, 256.0f, 0.0f};
+    auto pose = decode_pose_landmarks(raw_lm.data(), 0.9f, raw_world.data(), roi, 640, 480, 0.5f);
+    JAW_CHECK(pose.valid);
+    JAW_NEAR(pose.screen[0].x, 320.0f, 1e-3f);
+    JAW_NEAR(pose.screen[0].y, 240.0f, 1e-3f);
+    JAW_NEAR(pose.screen[11].x, 384.0f, 1e-3f);
+    JAW_NEAR(pose.screen[11].y, 240.0f, 1e-3f);
+    JAW_CHECK(pose.screen[0].visibility > 0.99f);
+}
+
+JAW_TEST(bone_solver_calibration_arm_raise_and_nan_safety) {
+    BoneSolver solver;
+    PoseEstimate neutral = make_neutral_pose();
+    solver.calibrate_neutral(neutral);
+    SolvedPose solved_neutral = solver.solve(neutral, 1.0f / 60.0f);
+    JAW_CHECK(solved_neutral.valid);
+    JAW_CHECK(solved_neutral.calibrated);
+    JAW_NEAR(solved_neutral.bone_rotations[BONE_UPPER_ARM_R].w, 1.0f, 1e-3f);
+    JAW_NEAR(solved_neutral.bone_rotations[BONE_UPPER_ARM_L].w, 1.0f, 1e-3f);
+
+    // Raise right arm forward (-Z in MediaPipe)
+    PoseEstimate raised = neutral;
+    raised.world[LM_RIGHT_ELBOW] = {0.18f, -0.50f, -0.28f};
+    raised.world[LM_RIGHT_WRIST] = {0.18f, -0.50f, -0.56f};
+    SolvedPose solved_raised{};
+    for (int i = 0; i < 30; ++i) {
+        solved_raised = solver.solve(raised, 1.0f / 60.0f);
+    }
+    JAW_CHECK(solved_raised.bone_rotations[BONE_UPPER_ARM_R].w < 0.85f);
+
+    // Inject NaN into a landmark -> outputs remain completely finite
+    PoseEstimate bad = raised;
+    bad.world[LM_LEFT_ELBOW].x = std::numeric_limits<float>::quiet_NaN();
+    SolvedPose solved_bad = solver.solve(bad, 1.0f / 60.0f);
+    for (int b = 0; b < kNumSolvedBones; ++b) {
+        JAW_CHECK(is_finite(solved_bad.bone_rotations[b]));
+    }
+}
+
+JAW_TEST(gait_detector_classifies_idle_walk_run_and_crouch) {
+    const float dt = 1.0f / 30.0f;
+    PoseEstimate base = make_neutral_pose();
+
+    // Idle
+    GaitDetector g_idle;
+    GaitMetrics m_idle{};
+    for (int i = 0; i < 45; ++i) {
+        m_idle = g_idle.update(base, i * dt, dt);
+    }
+    JAW_CHECK(m_idle.action == ActionState::Idle);
+    JAW_NEAR(m_idle.speed, 0.0f, 1e-3f);
+
+    // Walk in place (~1.4 Hz step cadence, modest knee/arm swing)
+    GaitDetector g_walk;
+    GaitMetrics m_walk{};
+    for (int i = 0; i < 90; ++i) {
+        const float t = i * dt;
+        const float s = std::sin(2.0f * kPi * 0.7f * t); // 0.7 full cycles = 1.4 steps/s
+        PoseEstimate p = base;
+        p.world[LM_LEFT_KNEE].y = 0.44f - 0.14f * std::fmax(0.0f, s);
+        p.world[LM_RIGHT_KNEE].y = 0.44f - 0.14f * std::fmax(0.0f, -s);
+        p.world[LM_LEFT_ANKLE].y = 0.86f - 0.16f * std::fmax(0.0f, s);
+        p.world[LM_RIGHT_ANKLE].y = 0.86f - 0.16f * std::fmax(0.0f, -s);
+        p.world[LM_LEFT_WRIST].z = -0.18f * (-s);
+        p.world[LM_RIGHT_WRIST].z = -0.18f * s;
+        p.screen[LM_LEFT_HIP].y = 240.0f;
+        p.screen[LM_RIGHT_HIP].y = 240.0f;
+        m_walk = g_walk.update(p, t, dt);
+    }
+    JAW_CHECK(m_walk.action == ActionState::Walk);
+    JAW_CHECK(m_walk.speed > 0.15f && m_walk.speed < 0.7f);
+
+    // Run in place (~3.2 Hz step cadence, vigorous knee lift + arm pump + forward lean)
+    GaitDetector g_run;
+    GaitMetrics m_run{};
+    for (int i = 0; i < 90; ++i) {
+        const float t = i * dt;
+        const float s = std::sin(2.0f * kPi * 1.6f * t); // 3.2 steps/s
+        PoseEstimate p = base;
+        p.world[LM_LEFT_SHOULDER].z = -0.10f;
+        p.world[LM_RIGHT_SHOULDER].z = -0.10f;
+        p.world[LM_LEFT_KNEE].y = 0.44f - 0.34f * std::fmax(0.0f, s);
+        p.world[LM_RIGHT_KNEE].y = 0.44f - 0.34f * std::fmax(0.0f, -s);
+        p.world[LM_LEFT_ANKLE].y = 0.86f - 0.36f * std::fmax(0.0f, s);
+        p.world[LM_RIGHT_ANKLE].y = 0.86f - 0.36f * std::fmax(0.0f, -s);
+        p.world[LM_LEFT_WRIST].z = -0.35f * (-s);
+        p.world[LM_RIGHT_WRIST].z = -0.35f * s;
+        p.screen[LM_LEFT_HIP].y = 240.0f - 10.0f * std::fabs(s);
+        p.screen[LM_RIGHT_HIP].y = 240.0f - 10.0f * std::fabs(s);
+        m_run = g_run.update(p, t, dt);
+    }
+    JAW_CHECK(m_run.action == ActionState::Run);
+    JAW_CHECK(m_run.speed > m_walk.speed);
+
+    // Crouch (sustained lowered hip/compressed leg distance)
+    GaitDetector g_crouch;
+    GaitMetrics m_crouch{};
+    for (int i = 0; i < 60; ++i) {
+        PoseEstimate p = base;
+        p.world[LM_LEFT_KNEE] = {-0.10f, 0.22f, -0.35f};
+        p.world[LM_RIGHT_KNEE] = {0.10f, 0.22f, -0.35f};
+        p.world[LM_LEFT_ANKLE] = {-0.10f, 0.48f, -0.05f};
+        p.world[LM_RIGHT_ANKLE] = {0.10f, 0.48f, -0.05f};
+        m_crouch = g_crouch.update(p, i * dt, dt);
+    }
+    JAW_CHECK(m_crouch.action == ActionState::Crouch);
 }
 
 int main() {

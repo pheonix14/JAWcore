@@ -13,6 +13,9 @@ enable_testing()
 set(JAW_CORE_SOURCES
     src/core/one_euro_filter.cpp
     src/core/image_ops.cpp
+    src/core/mediapipe_decode.cpp
+    src/core/bone_solver.cpp
+    src/core/gait_detector.cpp
 )
 
 add_library(jaw_core STATIC ${JAW_CORE_SOURCES})
