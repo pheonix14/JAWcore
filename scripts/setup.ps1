@@ -91,4 +91,12 @@ Fetch-File `
     -Url 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/pose_estimation_mediapipe/pose_estimation_mediapipe_2023mar.onnx' `
     -OutFile (Join-Path $ModelsDir 'pose_estimation_mediapipe_2023mar.onnx')
 
+Fetch-File `
+    -Url 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/palm_detection_mediapipe/palm_detection_mediapipe_2023feb.onnx' `
+    -OutFile (Join-Path $ModelsDir 'palm_detection_mediapipe_2023feb.onnx')
+
+Fetch-File `
+    -Url 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/handpose_estimation_mediapipe/handpose_estimation_mediapipe_2023feb.onnx' `
+    -OutFile (Join-Path $ModelsDir 'handpose_estimation_mediapipe_2023feb.onnx')
+
 Write-Host "Setup complete."

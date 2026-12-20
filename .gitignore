@@ -15,6 +15,7 @@ out/
 # Fetched third-party binaries and ML models
 third_party/
 models/*.onnx
+models/test_videos/
 
 # IDE / OS / local scratch
 .vs/

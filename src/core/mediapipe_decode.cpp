@@ -227,8 +227,23 @@ PoseEstimate decode_pose_landmarks(
         const float sy = roi.cy + (sin_a * ux + cos_a * uy);
         const float sz = l[2] * scale;
 
+        float vis = safe_sigmoid(l[3]);
+        float pres = safe_sigmoid(l[4]);
+        // Suppress BlazePose hallucinated confidence on off-screen or bottom-cropped lower-body landmarks
+        if (img_w > 0 && img_h > 0) {
+            const bool out_of_frame =
+                sx < 0.0f || sx > static_cast<float>(img_w) ||
+                sy < 0.0f || sy > static_cast<float>(img_h);
+            const bool lower_edge_pinned =
+                i >= LM_LEFT_KNEE && sy >= static_cast<float>(img_h) - 8.0f;
+            if (out_of_frame || lower_edge_pinned) {
+                vis = std::min(vis, 0.10f);
+                pres = std::min(pres, 0.10f);
+            }
+        }
+
         out.screen[static_cast<size_t>(i)] = {
-            sx, sy, sz, safe_sigmoid(l[3]), safe_sigmoid(l[4])
+            sx, sy, sz, vis, pres
         };
 
         out.world[static_cast<size_t>(i)] = {
