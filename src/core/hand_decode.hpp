@@ -100,6 +100,7 @@ public:
 private:
     bool grabbing_ = false;
     float strength_ = 0.0f;
+    int missed_frames_ = 0;
 };
 
 } // namespace jaw

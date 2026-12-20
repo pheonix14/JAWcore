@@ -35,6 +35,8 @@ constexpr int kIdLogBox = 111;
 constexpr int kIdHandCombo = 112;
 constexpr int kIdChkMic = 113;
 constexpr int kIdChkDepth = 114;
+constexpr int kIdBtnJawsTest = 115;
+constexpr int kIdChkRunEnter = 116;
 
 struct AppState {
     jaw::TrackingPipeline pipeline;
@@ -54,9 +56,11 @@ struct AppState {
     HWND hwnd_mic = nullptr;
     HWND hwnd_depth = nullptr;
     HWND hwnd_json = nullptr;
+    HWND hwnd_run_enter = nullptr;
     HWND hwnd_host = nullptr;
     HWND hwnd_port = nullptr;
     HWND hwnd_apply = nullptr;
+    HWND hwnd_jaws_test = nullptr;
     HWND hwnd_lbl_cam = nullptr;
     HWND hwnd_lbl_hand = nullptr;
     HWND hwnd_lbl_udp = nullptr;
@@ -219,8 +223,10 @@ void layout_controls(int cw, int ch) {
     MoveWindow(g_app->hwnd_host, x, 422, w - 82, 24, TRUE);
     MoveWindow(g_app->hwnd_port, x + w - 76, 422, 76, 24, TRUE);
     MoveWindow(g_app->hwnd_apply, x, 452, w, 24, TRUE);
+    MoveWindow(g_app->hwnd_jaws_test, x, 480, w - 94, 28, TRUE);
+    MoveWindow(g_app->hwnd_run_enter, x + w - 90, 483, 90, 22, TRUE);
 
-    const int log_header_y = 486;
+    const int log_header_y = 516;
     MoveWindow(g_app->hwnd_lbl_log, x, log_header_y + 4, 96, 18, TRUE);
     MoveWindow(g_app->hwnd_btn_open_log, x + w - 146, log_header_y, 70, 22, TRUE);
     MoveWindow(g_app->hwnd_btn_clear_log, x + w - 70, log_header_y, 70, 22, TRUE);
@@ -299,6 +305,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app->hwnd_host = make(L"EDIT", L"127.0.0.1", WS_BORDER | ES_AUTOHSCROLL, kIdEditHost, g_app->ui_font);
             g_app->hwnd_port = make(L"EDIT", L"11236", WS_BORDER | ES_NUMBER | ES_CENTER, kIdEditPort, g_app->ui_font);
             g_app->hwnd_apply = make(L"BUTTON", L"APPLY UDP TARGET", BS_PUSHBUTTON, kIdBtnApply, g_app->ui_font);
+            g_app->hwnd_jaws_test = make(L"BUTTON", L"JAWS TEST RUNNER", BS_PUSHBUTTON, kIdBtnJawsTest, g_app->ui_font);
+            g_app->hwnd_run_enter = make(L"BUTTON", L"Run->Enter", BS_AUTOCHECKBOX, kIdChkRunEnter, g_app->ui_font);
+            SendMessageW(g_app->hwnd_run_enter, BM_SETCHECK, BST_CHECKED, 0);
             g_app->hwnd_lbl_log = make(L"STATIC", L"Live Logger", 0, 0, g_app->ui_font);
             g_app->hwnd_btn_open_log = make(L"BUTTON", L"Open Log", BS_PUSHBUTTON, kIdBtnOpenLog, g_app->ui_font);
             g_app->hwnd_btn_clear_log = make(L"BUTTON", L"Clear", BS_PUSHBUTTON, kIdBtnClearLog, g_app->ui_font);
@@ -413,6 +422,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == kIdChkDepth) {
                 g_app->pipeline.set_depth_fb_enabled(
                     SendMessageW(g_app->hwnd_depth, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            } else if (id == kIdChkRunEnter) {
+                g_app->pipeline.set_run_enter_enabled(
+                    SendMessageW(g_app->hwnd_run_enter, BM_GETCHECK, 0, 0) == BST_CHECKED);
             } else if (id == kIdHandCombo && HIWORD(wp) == CBN_SELCHANGE) {
                 const int sel = static_cast<int>(SendMessageW(g_app->hwnd_hand, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel <= 2) {
@@ -426,6 +438,27 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const int port_i = std::atoi(get_window_text_utf8(g_app->hwnd_port).c_str());
                 if (port_i > 0 && port_i <= 65535 && !host.empty()) {
                     g_app->pipeline.update_udp_target(host, static_cast<uint16_t>(port_i));
+                }
+            } else if (id == kIdBtnJawsTest) {
+                // Launch JAWS central server + Unreal Engine 5.8 JAW in real time
+                const char* jaws_exe = "F:\\JAWS_server\\jaws_server.exe";
+                const char* jaws_dir = "F:\\JAWS_server";
+                const char* ue_exe = "E:\\UE_5.8\\Engine\\Binaries\\Win64\\UnrealEditor.exe";
+                const char* ue_args = "\"F:\\UE_Projects\\JAW\\JAW.uproject\"";
+                if (file_exists_a(jaws_exe)) {
+                    ShellExecuteA(hwnd, "open", jaws_exe, nullptr, jaws_dir, SW_SHOWNORMAL);
+                    jaw::Logger::instance().info("JAWS", "Started JAWS server (TCP :11239 ctrl, :11240 stream, UDP :11238 gyro)");
+                } else {
+                    jaw::Logger::instance().warn("JAWS", "Missing F:\\JAWS_server\\jaws_server.exe");
+                }
+                if (file_exists_a(ue_exe) && file_exists_a("F:\\UE_Projects\\JAW\\JAW.uproject")) {
+                    ShellExecuteA(hwnd, "open", ue_exe, ue_args, "F:\\UE_Projects\\JAW", SW_SHOWNORMAL);
+                    jaw::Logger::instance().info("JAWS", "Launching JAW UE 5.8 SouthIceland (-game 1280x720)");
+                } else {
+                    jaw::Logger::instance().warn("JAWS", "Missing UE 5.8 or F:\\UE_Projects\\JAW\\JAW.uproject");
+                }
+                if (!g_app->pipeline.is_running()) {
+                    start_tracking_from_ui();
                 }
             } else if (id == kIdBtnOpenLog) {
                 if (!g_app->log_file_path.empty()) {

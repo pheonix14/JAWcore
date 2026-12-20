@@ -108,9 +108,15 @@ bool PhoneCamRx::get_latest_frame(CameraFrame& out_frame, uint64_t& last_seen_id
     return !out_frame.rgb24.empty();
 }
 
-void PhoneCamRx::send_feedback(bool left_pinch, bool right_pinch, float strength, float depth_m, float yaw_deg) {
-    uint8_t pkt[16]{};
-    pkt[0] = 'J'; pkt[1] = 'A'; pkt[2] = 'W'; pkt[3] = 'P';
+void PhoneCamRx::send_feedback(bool left_pinch, bool right_pinch, float strength, float depth_m, float yaw_deg,
+                               bool l_valid, bool r_valid,
+                               float l_idx_x, float l_idx_y, float l_thm_x, float l_thm_y,
+                               float r_idx_x, float r_idx_y, float r_thm_x, float r_thm_y) {
+    auto q255 = [](float v) -> uint8_t {
+        return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+    };
+    uint8_t pkt[24]{};
+    pkt[0] = 'J'; pkt[1] = 'A'; pkt[2] = 'W'; pkt[3] = 'Q';
     pkt[4] = left_pinch ? 1u : 0u;
     pkt[5] = right_pinch ? 1u : 0u;
     const uint16_t sq = static_cast<uint16_t>(std::clamp(strength, 0.0f, 1.0f) * 1000.0f);
@@ -119,6 +125,16 @@ void PhoneCamRx::send_feedback(bool left_pinch, bool right_pinch, float strength
     std::memcpy(pkt + 6, &sq, 2);
     std::memcpy(pkt + 8, &dcm, 2);
     std::memcpy(pkt + 10, &ydeg, 2);
+    pkt[12] = static_cast<uint8_t>((l_valid ? 1u : 0u) | (r_valid ? 2u : 0u));
+    pkt[13] = q255(l_idx_x);
+    pkt[14] = q255(l_idx_y);
+    pkt[15] = q255(l_thm_x);
+    pkt[16] = q255(l_thm_y);
+    pkt[17] = q255(r_idx_x);
+    pkt[18] = q255(r_idx_y);
+    pkt[19] = q255(r_thm_x);
+    pkt[20] = q255(r_thm_y);
+    pkt[21] = 0u; pkt[22] = 0u; pkt[23] = 0u;
     std::lock_guard<std::mutex> lock(fb_mutex_);
     std::memcpy(fb_pkt_, pkt, sizeof(pkt));
     fb_dirty_ = true;
@@ -190,10 +206,10 @@ void PhoneCamRx::server_loop(uint16_t port) {
             if (!recv_all(client, hdr, sizeof(hdr), running_)) {
                 break;
             }
-            uint32_t magic = 0, len = 0;
-            std::memcpy(&magic, hdr, 4);
+            uint32_t len = 0;
             std::memcpy(&len, hdr + 4, 4);
-            if (magic != kFrameMagic || len == 0 || len > kMaxJpegBytes) {
+            const bool magic_ok = (hdr[0] == 'J' && hdr[1] == 'C' && hdr[2] == 'M' && hdr[3] == 'P');
+            if (!magic_ok || len == 0 || len > kMaxJpegBytes) {
                 Logger::instance().warn("PHONE", "Invalid JCMP frame header; disconnecting client");
                 break;
             }
@@ -210,19 +226,19 @@ void PhoneCamRx::server_loop(uint16_t port) {
                 }
                 frames_rx_.fetch_add(1);
             }
-            // Send latest JAWP world/pinch status back over the same TCP socket
-            uint8_t out_fb[16]{};
+            // Send latest 24-byte JAWQ pinch + 2-dot coordinates back over the same TCP socket
+            uint8_t out_fb[24]{};
             bool has_fb = false;
             {
                 std::lock_guard<std::mutex> lock(fb_mutex_);
                 if (fb_dirty_) {
-                    std::memcpy(out_fb, fb_pkt_, 16);
+                    std::memcpy(out_fb, fb_pkt_, sizeof(out_fb));
                     fb_dirty_ = false;
                     has_fb = true;
                 }
             }
             if (has_fb) {
-                (void)send(client, reinterpret_cast<const char*>(out_fb), 16, 0);
+                (void)send(client, reinterpret_cast<const char*>(out_fb), sizeof(out_fb), 0);
             }
         }
 

@@ -87,6 +87,7 @@ public:
     void set_hand_mode(HandInputMode mode) { hand_mode_.store(static_cast<int>(mode)); }
     void set_mic_enabled(bool enabled) { mic_enabled_.store(enabled); }
     void set_depth_fb_enabled(bool enabled) { depth_fb_enabled_.store(enabled); }
+    void set_run_enter_enabled(bool enabled) { run_enter_enabled_.store(enabled); }
     void update_udp_target(const std::string& host, uint16_t port);
 
     UiSnapshot snapshot() const;
@@ -101,6 +102,7 @@ private:
     std::atomic<int> hand_mode_{static_cast<int>(HandInputMode::PhoneCam)};
     std::atomic<bool> mic_enabled_{true};
     std::atomic<bool> depth_fb_enabled_{true};
+    std::atomic<bool> run_enter_enabled_{true};
 
     mutable std::mutex cfg_mutex_;
     std::string pending_host_ = "127.0.0.1";

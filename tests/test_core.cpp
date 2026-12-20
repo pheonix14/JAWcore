@@ -675,6 +675,34 @@ JAW_TEST(udp_v2_and_hand_packet_roundtrip_and_corruption) {
     JAW_NEAR(hdec.grab_strength, 0.93f, 1e-4f);
 }
 
+JAW_TEST(headset_pov_pinch_and_grace_hold) {
+    GrabDetector gd;
+    HandPoseEstimate hand;
+    hand.valid = true;
+    // Simulate dorsal/side-view headset POV where monocular 3D world.z stretches thumb & index apart (>0.80)
+    // while in 2D screen space they visibly pinch together (ratio = 0.25 < 0.48)!
+    hand.world[HLM_WRIST] = {0.0f, 0.0f, 0.0f};
+    hand.world[HLM_MIDDLE_MCP] = {0.0f, -0.10f, 0.0f};
+    hand.world[HLM_THUMB_TIP] = {-0.01f, -0.12f, -0.08f};
+    hand.world[HLM_INDEX_TIP] = {-0.01f, -0.12f, +0.02f};
+    hand.screen[HLM_WRIST] = {200.0f, 300.0f, 0.0f};
+    hand.screen[HLM_MIDDLE_MCP] = {200.0f, 200.0f, 0.0f}; // palm_2d = 100 px
+    hand.screen[HLM_THUMB_TIP] = {215.0f, 180.0f, 0.0f};
+    hand.screen[HLM_INDEX_TIP] = {230.0f, 200.0f, 0.0f};  // dist_2d = 25 px -> ratio 0.25
+    gd.update(hand);
+    JAW_CHECK(hand.is_grabbing);
+
+    // 1 and 2 dropped frames keep pinch steady (no flicker!)
+    HandPoseEstimate dropped{};
+    gd.update(dropped);
+    JAW_CHECK(dropped.is_grabbing);
+    gd.update(dropped);
+    JAW_CHECK(dropped.is_grabbing);
+    // 3rd dropped frame releases cleanly
+    gd.update(dropped);
+    JAW_CHECK(!dropped.is_grabbing);
+}
+
 int main() {
     return jaw_test::run_all();
 }

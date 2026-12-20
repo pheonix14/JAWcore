@@ -6,8 +6,14 @@
 #include "engine/onnx_rtmo_engine.hpp"
 #include "engine/phone_cam_rx.hpp"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 
 namespace jaw {
@@ -307,12 +313,80 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
         solved.gait = {};
         solved.gait.facing_yaw_deg = pose.body_yaw_deg;
 
+        // Run -> Enter assist: when Run->Enter is checked and Enter is pressed/armed, keep pressing Enter
+        // while vertical shoulder/wrist running bounce motion is active (releases immediately on stop).
+        static bool s_enter_armed = false;
+        static bool s_prev_enter_key = false;
+        static bool s_has_prev_y = false;
+        static float s_prev_sh_y = 0.0f;
+        static float s_prev_lw_y = 0.0f;
+        static float s_prev_rw_y = 0.0f;
+        static float s_run_energy = 0.0f;
+        static bool s_synthesized = false;
+        static auto s_last_tap = now;
+
+        const bool run_opt = run_enter_enabled_.load();
+        if (run_opt) {
+            const bool enter_down = !s_synthesized && ((GetAsyncKeyState(VK_RETURN) & 0x8000) != 0);
+            if (enter_down && !s_prev_enter_key) {
+                s_enter_armed = !s_enter_armed;
+                Logger::instance().info("RUN", s_enter_armed ? "Enter-hold ARMED (run to press Enter)" : "Enter-hold DISARMED");
+            }
+            s_prev_enter_key = enter_down;
+
+            if (pose.valid && pose.screen[LM_LEFT_SHOULDER].visibility > 0.45f &&
+                pose.screen[LM_RIGHT_SHOULDER].visibility > 0.45f) {
+                const float sh_y = 0.5f * (pose.screen[LM_LEFT_SHOULDER].y + pose.screen[LM_RIGHT_SHOULDER].y);
+                const float lw_y = pose.screen[LM_LEFT_WRIST].y;
+                const float rw_y = pose.screen[LM_RIGHT_WRIST].y;
+                if (s_has_prev_y) {
+                    const float inv_h = 1.0f / static_cast<float>(std::max(1, frame.height));
+                    const float d_sh = std::abs(sh_y - s_prev_sh_y) * inv_h / std::max(0.01f, dt);
+                    const float d_wr = 0.5f * (std::abs(lw_y - s_prev_lw_y) + std::abs(rw_y - s_prev_rw_y)) * inv_h / std::max(0.01f, dt);
+                    const float inst = d_sh * 1.4f + d_wr * 0.6f;
+                    s_run_energy = s_run_energy * 0.78f + inst * 0.22f;
+                }
+                s_prev_sh_y = sh_y; s_prev_lw_y = lw_y; s_prev_rw_y = rw_y;
+                s_has_prev_y = true;
+            } else {
+                s_run_energy *= 0.6f;
+            }
+
+            const bool is_running_motion = s_enter_armed && pose.valid && (s_run_energy > 0.28f);
+            if (is_running_motion && std::chrono::duration<float>(now - s_last_tap).count() >= 0.095f) {
+                INPUT in[2]{};
+                in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_RETURN;
+                in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_RETURN; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                s_synthesized = true;
+                SendInput(2, in, sizeof(INPUT));
+                s_synthesized = false;
+                s_last_tap = now;
+            }
+        } else {
+            s_enter_armed = false;
+            s_has_prev_y = false;
+            s_run_energy = 0.0f;
+        }
+
         if (hand_ready && phone_rx.is_connected()) {
-            const bool lp = active_hands[0].valid && active_hands[0].is_grabbing;
-            const bool rp = active_hands[1].valid && active_hands[1].is_grabbing;
-            const float str = std::max(active_hands[0].valid ? active_hands[0].grab_strength : 0.0f,
-                                       active_hands[1].valid ? active_hands[1].grab_strength : 0.0f);
-            phone_rx.send_feedback(lp, rp, str, solved.depth_offset_m, solved.body_yaw_deg);
+            const bool lv = active_hands[0].valid;
+            const bool rv = active_hands[1].valid;
+            const bool lp = lv && active_hands[0].is_grabbing;
+            const bool rp = rv && active_hands[1].is_grabbing;
+            const float str = std::max(lv ? active_hands[0].grab_strength : 0.0f,
+                                       rv ? active_hands[1].grab_strength : 0.0f);
+            const float ph_w = static_cast<float>(std::max(1, phone_frame.width));
+            const float ph_h = static_cast<float>(std::max(1, phone_frame.height));
+            const float l_ix = lv ? (active_hands[0].screen[HLM_INDEX_TIP].x / ph_w) : 0.5f;
+            const float l_iy = lv ? (active_hands[0].screen[HLM_INDEX_TIP].y / ph_h) : 0.5f;
+            const float l_tx = lv ? (active_hands[0].screen[HLM_THUMB_TIP].x / ph_w) : 0.5f;
+            const float l_ty = lv ? (active_hands[0].screen[HLM_THUMB_TIP].y / ph_h) : 0.5f;
+            const float r_ix = rv ? (active_hands[1].screen[HLM_INDEX_TIP].x / ph_w) : 0.5f;
+            const float r_iy = rv ? (active_hands[1].screen[HLM_INDEX_TIP].y / ph_h) : 0.5f;
+            const float r_tx = rv ? (active_hands[1].screen[HLM_THUMB_TIP].x / ph_w) : 0.5f;
+            const float r_ty = rv ? (active_hands[1].screen[HLM_THUMB_TIP].y / ph_h) : 0.5f;
+            phone_rx.send_feedback(lp, rp, str, solved.depth_offset_m, solved.body_yaw_deg,
+                                   lv, rv, l_ix, l_iy, l_tx, l_ty, r_ix, r_iy, r_tx, r_ty);
         }
 
         const float speak = want_mic ? mic.speaking_level() : 0.0f;

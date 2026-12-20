@@ -339,7 +339,7 @@ std::vector<PalmDetection> OnnxHandEngine::run_palm_detector(
 
     std::vector<PalmDetection> dets;
     if (regs && scores) {
-        dets = decode_palm_detections(regs, scores, 2016, width, height, lb.pad_x, lb.pad_y, 0.50f, 0.30f, anchors_);
+        dets = decode_palm_detections(regs, scores, 2016, width, height, lb.pad_x, lb.pad_y, 0.36f, 0.30f, anchors_);
     }
     for (auto* v : outs) if (v) ort->ReleaseValue(v);
     return dets;
@@ -417,7 +417,7 @@ HandPoseEstimate OnnxHandEngine::run_hand_estimator(
 
     HandPoseEstimate est;
     if (lm63 && world63 && conf_p && hand_p) {
-        est = decode_hand_landmarks(lm63, conf_p[0], hand_p[0], world63, roi, 0.55f);
+        est = decode_hand_landmarks(lm63, conf_p[0], hand_p[0], world63, roi, 0.38f);
     }
     for (auto* v : outs) if (v) ort->ReleaseValue(v);
     return est;
