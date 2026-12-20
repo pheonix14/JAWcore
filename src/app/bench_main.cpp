@@ -3,6 +3,7 @@
 #include "core/pose_types.hpp"
 #include "engine/onnx_hand_engine.hpp"
 #include "engine/onnx_pose_engine.hpp"
+#include "engine/onnx_rtmo_engine.hpp"
 #include "engine/video_file_mf.hpp"
 
 #include <windows.h>
@@ -55,6 +56,7 @@ int main(int argc, char** argv) {
     const std::string video_path = argv[1];
     int max_frames = 300;
     bool run_hands = false;
+    bool use_rtmo = false;
     std::string csv_path;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -62,6 +64,8 @@ int main(int argc, char** argv) {
             max_frames = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--hands") {
             run_hands = true;
+        } else if (arg == "--rtmo") {
+            use_rtmo = true;
         } else if (arg == "--out-csv" && i + 1 < argc) {
             csv_path = argv[++i];
         }
@@ -73,13 +77,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    jaw::OnnxRtmoEngine rtmo_engine;
     jaw::OnnxPoseEngine pose_engine;
-    if (!pose_engine.initialize(
-            resolve_model("person_detection_mediapipe_2023mar.onnx"),
-            resolve_model("pose_estimation_mediapipe_2023mar.onnx"),
-            true)) {
-        std::fprintf(stderr, "Pose engine init failed: %s\n", pose_engine.last_error().c_str());
-        return 1;
+    if (use_rtmo) {
+        if (!rtmo_engine.initialize(resolve_model("rtmo-s.onnx"), true)) {
+            std::fprintf(stderr, "RTMO engine init failed: %s\n", rtmo_engine.last_error().c_str());
+            return 1;
+        }
+    } else {
+        if (!pose_engine.initialize(
+                resolve_model("person_detection_mediapipe_2023mar.onnx"),
+                resolve_model("pose_estimation_mediapipe_2023mar.onnx"),
+                true)) {
+            std::fprintf(stderr, "Pose engine init failed: %s\n", pose_engine.last_error().c_str());
+            return 1;
+        }
     }
 
     jaw::OnnxHandEngine hand_engine;
@@ -135,7 +147,17 @@ int main(int argc, char** argv) {
         prev_ts = ts;
 
         jaw::InferenceStats stats{};
-        const jaw::PoseEstimate pose = pose_engine.infer(frame.rgb24.data(), frame.width, frame.height, &stats);
+        jaw::PoseEstimate pose{};
+        if (use_rtmo) {
+            jaw::RtmoStats rs{};
+            pose = rtmo_engine.infer(frame.rgb24.data(), frame.width, frame.height, dt, &rs);
+            stats.pose_ms = rs.infer_ms;
+            stats.raw_pose_conf = pose.confidence;
+            stats.det_score = rs.det_score;
+            stats.track_status = rs.track_status;
+        } else {
+            pose = pose_engine.infer(frame.rgb24.data(), frame.width, frame.height, &stats);
+        }
         const jaw::SolvedPose solved = solver.solve(pose, dt);
         const jaw::GaitMetrics gm = gait.update(pose, static_cast<float>(ts), dt);
 
@@ -196,7 +218,9 @@ int main(int argc, char** argv) {
 
     std::printf("JAWcore Video Benchmark\n");
     std::printf("  video:       %s (%dx%d @ %.2f fps)\n", video_path.c_str(), video.width(), video.height(), video.fps());
-    std::printf("  provider:    %s\n", pose_engine.execution_provider().c_str());
+    std::printf("  provider:    %s (%s)\n",
+                (use_rtmo ? rtmo_engine.execution_provider() : pose_engine.execution_provider()).c_str(),
+                use_rtmo ? "RTMO-s" : "BlazePose");
     std::printf("  frames:      %d (valid=%d, lock=%.1f%%)\n", total, valid_frames, lock_pct);
     std::printf("  status:      SEARCH=%d ACQUIRED=%d TRACK=%d GRACE_HOLD=%d LOST=%d\n",
                 cnt_status[0], cnt_status[1], cnt_status[2], cnt_status[3], cnt_status[4]);

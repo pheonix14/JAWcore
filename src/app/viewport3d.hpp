@@ -4,6 +4,9 @@
 
 #include <windows.h>
 
+#include <cstdint>
+#include <vector>
+
 namespace jaw {
 
 class Viewport3D {
@@ -19,12 +22,19 @@ public:
 
 private:
     float yaw_rad_ = 0.42f;
-    float pitch_rad_ = 0.20f;
-    float distance_ = 3.15f;
+    float pitch_rad_ = 0.18f;
+    float distance_ = 3.25f;
     float scroll_x_ = 0.0f;
+    float pelvis_z_smoothed_ = 0.90f;
+    float root_x_smoothed_ = 0.0f;
     bool dragging_ = false;
     int last_x_ = 0;
     int last_y_ = 0;
+
+    int fb_w_ = 0;
+    int fb_h_ = 0;
+    std::vector<uint32_t> color_buf_;
+    std::vector<float> z_buf_;
 };
 
 } // namespace jaw

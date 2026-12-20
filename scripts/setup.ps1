@@ -82,7 +82,12 @@ if (-not (Test-Path (Join-Path $OrtBin 'DirectML.dll'))) {
     Write-Host "Already present: DirectML.dll"
 }
 
-# 3. MediaPipe BlazePose ONNX models from opencv/opencv_zoo (Apache-2.0)
+# 3. RTMO-s single-stage pose model (Apache-2.0, primary body tracker)
+Fetch-File `
+    -Url 'https://huggingface.co/bukuroo/RTMO-ONNX/resolve/main/rtmo-s.onnx' `
+    -OutFile (Join-Path $ModelsDir 'rtmo-s.onnx')
+
+# 4. MediaPipe BlazePose / Palm / HandPose ONNX models from opencv/opencv_zoo (Apache-2.0)
 Fetch-File `
     -Url 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/person_detection_mediapipe/person_detection_mediapipe_2023mar.onnx' `
     -OutFile (Join-Path $ModelsDir 'person_detection_mediapipe_2023mar.onnx')

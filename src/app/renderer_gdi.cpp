@@ -34,17 +34,6 @@ COLORREF confidence_color(float vis) {
     return kRed;
 }
 
-COLORREF action_color(ActionState act) {
-    switch (act) {
-        case ActionState::Idle: return RGB(72, 80, 102);
-        case ActionState::Walk: return RGB(42, 132, 255);
-        case ActionState::Run: return RGB(34, 197, 94);
-        case ActionState::Crouch: return RGB(245, 158, 11);
-        case ActionState::Jump: return RGB(168, 85, 247);
-    }
-    return RGB(72, 80, 102);
-}
-
 const char* track_state_label(TrackStatus s) {
     switch (s) {
         case TrackStatus::Searching: return "SEARCH";
@@ -163,7 +152,7 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
     const int cam_w = static_cast<int>(inner_w * 0.56f);
     const int rig_w = inner_w - cam_w;
     const int stage_top = pad;
-    const int stage_bot = ch - 58;
+    const int stage_bot = ch - pad;
     const int stage_h = std::max(80, stage_bot - stage_top);
 
     const RECT cam_box{pad, stage_top, pad + cam_w, stage_bot};
@@ -308,46 +297,10 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
     }
     RestoreDC(dc, saved_cam_clip);
 
-    // 2. Interactive 3D mannequin pane (driven by outgoing JawPosePacketV1 bone quaternions)
+    // 2. Interactive 3D mannequin pane (driven by outgoing JawPosePacketV2 bone quaternions)
     viewport3d_.render(dc, rig_box, snap.solved, dt_sec, font_body_, font_mono_);
 
-    // 3. Bottom action + speed strip across both panes
-    const RECT strip{pad, ch - 48, view_w - pad, ch - 10};
-    draw_round_box(dc, strip, 8, RGB(20, 24, 36), kBorder);
-
-    const ActionState act = snap.solved.gait.action;
-    const RECT badge{strip.left + 8, strip.top + 6, strip.left + 108, strip.bottom - 6};
-    draw_round_box(dc, badge, 6, action_color(act), action_color(act));
-    draw_text_w(dc, to_wide(action_name(act)), badge, RGB(255, 255, 255), font_badge_,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    const int bar_left = badge.right + 12;
-    const int bar_right = std::min(bar_left + 190, static_cast<int>(strip.right) - 240);
-    if (bar_right > bar_left + 30) {
-        const RECT bar_bg{bar_left, strip.top + 12, bar_right, strip.bottom - 12};
-        draw_round_box(dc, bar_bg, 6, RGB(34, 40, 58), kBorder);
-        const float spd = std::clamp(snap.solved.gait.speed, 0.0f, 1.0f);
-        if (spd > 0.01f) {
-            const int fill_r = bar_left + static_cast<int>((bar_right - bar_left) * spd);
-            const RECT bar_fg{bar_left + 1, strip.top + 13, std::max(bar_left + 6, fill_r), strip.bottom - 13};
-            draw_round_box(dc, bar_fg, 5, action_color(act), action_color(act));
-        }
-    }
-
-    char hud_buf[180];
-    std::snprintf(hud_buf, sizeof(hud_buf),
-                  "Speed: %.2f   Cadence: %.1f Hz   Lean: %.0f deg   Yaw: %.0f deg   State: %s   Conf: %.0f%%",
-                  snap.solved.gait.speed,
-                  snap.solved.gait.cadence_hz,
-                  snap.solved.gait.torso_lean_deg,
-                  snap.solved.gait.facing_yaw_deg,
-                  track_state_label(snap.track_status),
-                  snap.raw_pose_conf * 100.0f);
-    const RECT hud_rect{std::max<LONG>(bar_right + 12, badge.right + 12), strip.top, strip.right - 10, strip.bottom};
-    draw_text_w(dc, to_wide(hud_buf), hud_rect, kTextMain, font_body_,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    // 4. Right panel header & stats (controls sit y=200..440, live logger sits below)
+    // 3. Right panel header & stats (controls sit y=200..480, live logger sits below)
     const int px = view_w + 14;
     const int pw = side_panel_width - 28;
     draw_text_w(dc, L"JAW Body Tracker", {px, 12, px + pw, 36}, kTextMain, font_title_,
@@ -369,7 +322,7 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
     char stats_buf[512];
     std::snprintf(stats_buf, sizeof(stats_buf),
                   "FPS:      %.1f  |  Infer: %.1f ms\n"
-                  "Provider: %s\n"
+                  "Depth/Yaw:%+.2fm | %+.0f deg\n"
                   "Track:    %s  (raw %.2f)\n"
                   "Hands:    L=%s R=%s (Phone:%s)\n"
                   "Mic/Spk:  %.0f%% (%s)\n"
@@ -377,7 +330,8 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
                   "Calib:    %s  |  JAW2 + JAWH",
                   snap.fps,
                   snap.infer_ms,
-                  snap.ep_name.empty() ? "Pending" : snap.ep_name.c_str(),
+                  snap.solved.depth_offset_m,
+                  snap.solved.body_yaw_deg,
                   track_state_label(snap.track_status),
                   snap.raw_pose_conf,
                   hl_str, hr_str,

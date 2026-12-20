@@ -3,6 +3,7 @@
 #include "engine/camera_mf.hpp"
 #include "engine/onnx_hand_engine.hpp"
 #include "engine/onnx_pose_engine.hpp"
+#include "engine/onnx_rtmo_engine.hpp"
 #include "engine/tracking_pipeline.hpp"
 
 #include <commctrl.h>
@@ -33,6 +34,7 @@ constexpr int kIdBtnClearLog = 110;
 constexpr int kIdLogBox = 111;
 constexpr int kIdHandCombo = 112;
 constexpr int kIdChkMic = 113;
+constexpr int kIdChkDepth = 114;
 
 struct AppState {
     jaw::TrackingPipeline pipeline;
@@ -50,6 +52,7 @@ struct AppState {
     HWND hwnd_calib = nullptr;
     HWND hwnd_mirror = nullptr;
     HWND hwnd_mic = nullptr;
+    HWND hwnd_depth = nullptr;
     HWND hwnd_json = nullptr;
     HWND hwnd_host = nullptr;
     HWND hwnd_port = nullptr;
@@ -139,12 +142,23 @@ void refresh_log_box() {
 }
 
 int run_model_self_test(const std::string& exe_dir) {
+    const std::string rtmo = resolve_model_path(exe_dir, "rtmo-s.onnx");
     const std::string person = resolve_model_path(exe_dir, "person_detection_mediapipe_2023mar.onnx");
     const std::string pose = resolve_model_path(exe_dir, "pose_estimation_mediapipe_2023mar.onnx");
     const std::string palm = resolve_model_path(exe_dir, "palm_detection_mediapipe_2023feb.onnx");
     const std::string hand = resolve_model_path(exe_dir, "handpose_estimation_mediapipe_2023feb.onnx");
-    std::printf("JAWcore v2 self-test:\n  person_model=%s\n  pose_model=%s\n  palm_model=%s\n  hand_model=%s\n",
-                person.c_str(), pose.c_str(), palm.c_str(), hand.c_str());
+    std::printf("JAWcore v2 self-test:\n  rtmo_model=%s\n  person_model=%s\n  pose_model=%s\n  palm_model=%s\n  hand_model=%s\n",
+                rtmo.c_str(), person.c_str(), pose.c_str(), palm.c_str(), hand.c_str());
+
+    std::vector<uint8_t> img(640 * 480 * 3, 24);
+    jaw::OnnxRtmoEngine rtmo_engine;
+    if (!rtmo_engine.initialize(rtmo, true)) {
+        std::printf("SELF-TEST FAIL (rtmo): %s\n", rtmo_engine.last_error().c_str());
+        return 1;
+    }
+    jaw::RtmoStats rstats{};
+    (void)rtmo_engine.infer(img.data(), 640, 480, 1.0f / 30.0f, &rstats);
+    std::printf("  rtmo=%s rtmo_infer_ms=%.2f\n", rtmo_engine.model_summary().c_str(), rstats.infer_ms);
 
     jaw::OnnxPoseEngine engine;
     if (!engine.initialize(person, pose, true)) {
@@ -153,7 +167,6 @@ int run_model_self_test(const std::string& exe_dir) {
     }
     std::printf("  body=%s\n", engine.describe_models().c_str());
 
-    std::vector<uint8_t> img(640 * 480 * 3, 24);
     jaw::InferenceStats stats{};
     (void)engine.infer(img.data(), 640, 480, &stats);
     float pose_probe_ms = 0.0f;
@@ -198,9 +211,10 @@ void layout_controls(int cw, int ch) {
     MoveWindow(g_app->hwnd_hand, x, 274, w, 120, TRUE);
     MoveWindow(g_app->hwnd_start, x, 306, w, 30, TRUE);
     MoveWindow(g_app->hwnd_calib, x, 342, w, 28, TRUE);
-    MoveWindow(g_app->hwnd_mirror, x, 376, w / 3 + 12, 22, TRUE);
-    MoveWindow(g_app->hwnd_mic, x + w / 3 + 12, 376, w / 3 - 8, 22, TRUE);
-    MoveWindow(g_app->hwnd_json, x + (2 * w) / 3 + 6, 376, w / 3 - 6, 22, TRUE);
+    MoveWindow(g_app->hwnd_mirror, x, 376, 62, 22, TRUE);
+    MoveWindow(g_app->hwnd_mic, x + 64, 376, 52, 22, TRUE);
+    MoveWindow(g_app->hwnd_depth, x + 118, 376, 92, 22, TRUE);
+    MoveWindow(g_app->hwnd_json, x + 212, 376, w - 212, 22, TRUE);
     MoveWindow(g_app->hwnd_lbl_udp, x, 404, w, 16, TRUE);
     MoveWindow(g_app->hwnd_host, x, 422, w - 82, 24, TRUE);
     MoveWindow(g_app->hwnd_port, x + w - 76, 422, 76, 24, TRUE);
@@ -229,6 +243,7 @@ void start_tracking_from_ui() {
 
     jaw::PipelineConfig cfg;
     cfg.camera_index = cam_idx;
+    cfg.rtmo_model_path = resolve_model_path(g_app->exe_dir, "rtmo-s.onnx");
     cfg.person_model_path = resolve_model_path(g_app->exe_dir, "person_detection_mediapipe_2023mar.onnx");
     cfg.pose_model_path = resolve_model_path(g_app->exe_dir, "pose_estimation_mediapipe_2023mar.onnx");
     cfg.palm_model_path = resolve_model_path(g_app->exe_dir, "palm_detection_mediapipe_2023feb.onnx");
@@ -237,6 +252,7 @@ void start_tracking_from_ui() {
     cfg.udp_port = port;
     cfg.prefer_gpu_directml = true;
     cfg.enable_mic = (SendMessageW(g_app->hwnd_mic, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.enable_depth_fb = (SendMessageW(g_app->hwnd_depth, BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.hand_mode = static_cast<jaw::HandInputMode>(hand_idx);
 
     g_app->pipeline.set_mirror(SendMessageW(g_app->hwnd_mirror, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -276,8 +292,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app->hwnd_start = make(L"BUTTON", L"START TRACKING", BS_PUSHBUTTON, kIdBtnStart, g_app->ui_font);
             g_app->hwnd_calib = make(L"BUTTON", L"CALIBRATE NEUTRAL POSE", BS_PUSHBUTTON, kIdBtnCalib, g_app->ui_font);
             g_app->hwnd_mirror = make(L"BUTTON", L"Mirror", BS_AUTOCHECKBOX, kIdChkMirror, g_app->ui_font);
-            g_app->hwnd_mic = make(L"BUTTON", L"Mic Spk", BS_AUTOCHECKBOX, kIdChkMic, g_app->ui_font);
-            g_app->hwnd_json = make(L"BUTTON", L"Log JSON", BS_AUTOCHECKBOX, kIdChkJson, g_app->ui_font);
+            g_app->hwnd_mic = make(L"BUTTON", L"Mic", BS_AUTOCHECKBOX, kIdChkMic, g_app->ui_font);
+            g_app->hwnd_depth = make(L"BUTTON", L"Depth F/B", BS_AUTOCHECKBOX, kIdChkDepth, g_app->ui_font);
+            g_app->hwnd_json = make(L"BUTTON", L"JSON", BS_AUTOCHECKBOX, kIdChkJson, g_app->ui_font);
             g_app->hwnd_lbl_udp = make(L"STATIC", L"UDP Target (Host / Port)", 0, 0, g_app->ui_font);
             g_app->hwnd_host = make(L"EDIT", L"127.0.0.1", WS_BORDER | ES_AUTOHSCROLL, kIdEditHost, g_app->ui_font);
             g_app->hwnd_port = make(L"EDIT", L"11236", WS_BORDER | ES_NUMBER | ES_CENTER, kIdEditPort, g_app->ui_font);
@@ -292,6 +309,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             SendMessageW(g_app->hwnd_mirror, BM_SETCHECK, BST_CHECKED, 0);
             SendMessageW(g_app->hwnd_mic, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(g_app->hwnd_depth, BM_SETCHECK, BST_CHECKED, 0);
 
             g_app->cameras = jaw::CameraMF::enumerate_cameras();
             if (g_app->cameras.empty()) {
@@ -392,6 +410,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == kIdChkMic) {
                 g_app->pipeline.set_mic_enabled(
                     SendMessageW(g_app->hwnd_mic, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            } else if (id == kIdChkDepth) {
+                g_app->pipeline.set_depth_fb_enabled(
+                    SendMessageW(g_app->hwnd_depth, BM_GETCHECK, 0, 0) == BST_CHECKED);
             } else if (id == kIdHandCombo && HIWORD(wp) == CBN_SELCHANGE) {
                 const int sel = static_cast<int>(SendMessageW(g_app->hwnd_hand, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && sel <= 2) {

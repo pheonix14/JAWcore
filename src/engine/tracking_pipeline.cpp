@@ -3,6 +3,7 @@
 #include "core/logger.hpp"
 #include "engine/mic_winmm.hpp"
 #include "engine/onnx_hand_engine.hpp"
+#include "engine/onnx_rtmo_engine.hpp"
 #include "engine/phone_cam_rx.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@ bool TrackingPipeline::start(const PipelineConfig& cfg) {
     stop();
     hand_mode_.store(static_cast<int>(cfg.hand_mode));
     mic_enabled_.store(cfg.enable_mic);
+    depth_fb_enabled_.store(cfg.enable_depth_fb);
     {
         std::lock_guard<std::mutex> lock(cfg_mutex_);
         pending_host_ = cfg.udp_host;
@@ -69,13 +71,21 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
         running_.store(false);
     };
 
+    OnnxRtmoEngine rtmo_engine;
     OnnxPoseEngine engine;
-    if (!engine.initialize(cfg.person_model_path, cfg.pose_model_path, cfg.prefer_gpu_directml)) {
-        Logger::instance().error("ENGINE", engine.last_error());
-        fail_exit(engine.last_error());
+    bool use_rtmo = false;
+    if (!cfg.rtmo_model_path.empty() && rtmo_engine.initialize(cfg.rtmo_model_path, cfg.prefer_gpu_directml)) {
+        use_rtmo = true;
+        Logger::instance().info("ENGINE", "RTMO-s single-stage body tracker ready: " + rtmo_engine.execution_provider());
+    } else if (engine.initialize(cfg.person_model_path, cfg.pose_model_path, cfg.prefer_gpu_directml)) {
+        Logger::instance().info("ENGINE", "BlazePose fallback ready: " + engine.execution_provider());
+    } else {
+        const std::string err = use_rtmo ? rtmo_engine.last_error() : (rtmo_engine.last_error() + " | " + engine.last_error());
+        Logger::instance().error("ENGINE", err);
+        fail_exit(err);
         return;
     }
-    Logger::instance().info("ENGINE", "Body tracker ready: " + engine.execution_provider());
+    const std::string ep_label = use_rtmo ? rtmo_engine.execution_provider() : engine.execution_provider();
 
     OnnxHandEngine hand_engine;
     const bool hand_ready = !cfg.palm_model_path.empty() && !cfg.hand_model_path.empty() &&
@@ -102,7 +112,7 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
 
     {
         std::lock_guard<std::mutex> lock(snap_mutex_);
-        snap_.ep_name = engine.execution_provider();
+        snap_.ep_name = ep_label;
         snap_.status_text = "Opening camera...";
     }
 
@@ -125,7 +135,6 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
     Logger::instance().info("UDP", "Streaming JAW2 + JAWH to " + cfg.udp_host + ":" + std::to_string(cfg.udp_port));
 
     BoneSolver bone_solver;
-    GaitDetector gait_detector;
     CameraFrame frame;
     CameraFrame phone_frame;
     uint64_t last_phone_frame_id = 0;
@@ -142,7 +151,6 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
     uint64_t frame_id = 0;
     float fps_ema = 0.0f;
     TrackStatus prev_track_status = TrackStatus::Searching;
-    ActionState prev_action = ActionState::Idle;
     bool prev_grab[2]{false, false};
     std::array<HandPoseEstimate, 2> active_hands{};
 
@@ -194,14 +202,25 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
 
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now - last_tp).count(), 0.001f, 0.25f);
-        const float elapsed = std::chrono::duration<float>(now - start_tp).count();
         last_tp = now;
 
         const float inst_fps = 1.0f / dt;
         fps_ema = (fps_ema <= 0.1f) ? inst_fps : (fps_ema * 0.85f + inst_fps * 0.15f);
 
         InferenceStats stats{};
-        PoseEstimate pose = engine.infer(frame.rgb24.data(), frame.width, frame.height, &stats);
+        PoseEstimate pose{};
+        if (use_rtmo) {
+            rtmo_engine.set_depth_tracking_enabled(depth_fb_enabled_.load());
+            RtmoStats rstats{};
+            pose = rtmo_engine.infer(frame.rgb24.data(), frame.width, frame.height, dt, &rstats);
+            stats.pose_ms = rstats.infer_ms;
+            stats.det_score = rstats.det_score;
+            stats.raw_pose_conf = pose.confidence;
+            stats.track_status = rstats.track_status;
+            stats.roi = {};
+        } else {
+            pose = engine.infer(frame.rgb24.data(), frame.width, frame.height, &stats);
+        }
 
         // Hand & grab tracking (runs on laptop GPU using phone camera stream or laptop webcam)
         HandInferStats hstats{};
@@ -271,11 +290,10 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
                         avg.world[idx] = calib_sum[idx] * inv;
                     }
                     bone_solver.calibrate_neutral(avg);
-                    const float l_span = avg.world[LM_LEFT_ANKLE].y - avg.world[LM_LEFT_HIP].y;
-                    const float r_span = avg.world[LM_RIGHT_ANKLE].y - avg.world[LM_RIGHT_HIP].y;
-                    gait_detector.set_baseline_leg_span(0.5f * (l_span + r_span));
-                    Logger::instance().info("CALIB", "Calibrated from 15 frames (leg_span=" +
-                                                         std::to_string(0.5f * (l_span + r_span)) + "m)");
+                    if (use_rtmo) {
+                        rtmo_engine.recalibrate_baseline();
+                    }
+                    Logger::instance().info("CALIB", "Calibrated neutral pose + depth baseline from 15 frames");
                     calib_pending = false;
                 }
             } else if (++calib_wait_frames > 90) {
@@ -285,16 +303,16 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
         }
 
         SolvedPose solved = bone_solver.solve(pose, dt);
-        if (pose.valid) {
-            solved.gait = gait_detector.update(pose, elapsed, dt);
-            if (solved.gait.action != prev_action) {
-                char msg[128];
-                std::snprintf(msg, sizeof(msg), "%s -> %s (speed=%.2f cadence=%.1fHz)",
-                              action_name(prev_action), action_name(solved.gait.action),
-                              solved.gait.speed, solved.gait.cadence_hz);
-                Logger::instance().info("GAIT", msg);
-                prev_action = solved.gait.action;
-            }
+        // Gait/action classifier disabled for pure skeleton/bone + hand/grab tracking.
+        solved.gait = {};
+        solved.gait.facing_yaw_deg = pose.body_yaw_deg;
+
+        if (hand_ready && phone_rx.is_connected()) {
+            const bool lp = active_hands[0].valid && active_hands[0].is_grabbing;
+            const bool rp = active_hands[1].valid && active_hands[1].is_grabbing;
+            const float str = std::max(active_hands[0].valid ? active_hands[0].grab_strength : 0.0f,
+                                       active_hands[1].valid ? active_hands[1].grab_strength : 0.0f);
+            phone_rx.send_feedback(lp, rp, str, solved.depth_offset_m, solved.body_yaw_deg);
         }
 
         const float speak = want_mic ? mic.speaking_level() : 0.0f;
@@ -323,12 +341,10 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
         if (std::chrono::duration<float>(now - last_log_tp).count() >= 2.0f) {
             char msg[220];
             std::snprintf(msg, sizeof(msg),
-                          "fps=%.1f infer=%.1fms state=%s conf=%.2f action=%s spd=%.2f speak=%.2f h=%d/%d udp=%llu",
+                          "fps=%.1f infer=%.1fms state=%s conf=%.2f speak=%.2f h=%d/%d udp=%llu",
                           fps_ema, total_infer_ms,
                           track_status_name(stats.track_status),
                           stats.raw_pose_conf,
-                          action_name(solved.gait.action),
-                          solved.gait.speed,
                           speak,
                           active_hands[0].valid ? 1 : 0,
                           active_hands[1].valid ? 1 : 0,
@@ -371,7 +387,7 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
             snap_.packets_sent = sender.packets_sent();
             snap_.send_errors = sender.send_errors();
             snap_.calibrated = bone_solver.is_calibrated();
-            snap_.ep_name = engine.execution_provider();
+            snap_.ep_name = ep_label;
             snap_.status_text = ui_status;
             if (debug_json_.load()) {
                 snap_.last_json = std::move(json_line);

@@ -114,8 +114,8 @@ JAW_TEST(image_ops_letterbox_and_edge_padding) {
     if (lb.data.size() == 3 * 20 * 20) {
         JAW_NEAR(lb.pad_x, 0.0f, 1e-4f);
         JAW_NEAR(lb.pad_y, 10.0f, 1e-3f);
-        // Top padded row (y=0) should be black -> normalized -1.0f in [-1, 1] mode
-        JAW_NEAR(lb.data[0], -1.0f, 1e-3f);
+        // Top padded row (y=0) matches opencv_zoo mp_persondet.py (0.0f after [-1, 1] shift)
+        JAW_NEAR(lb.data[0], 0.0f, 1e-3f);
         // Center pixel (y=10, x=10) should be red -> +1.0f in R plane, -1.0f in G plane
         JAW_NEAR(lb.data[0 * 400 + 10 * 20 + 10], 1.0f, 1e-2f);
         JAW_NEAR(lb.data[1 * 400 + 10 * 20 + 10], -1.0f, 1e-2f);
@@ -268,6 +268,21 @@ JAW_TEST(bone_solver_calibration_arm_raise_and_nan_safety) {
     for (int b = 0; b < kNumSolvedBones; ++b) {
         JAW_CHECK(is_finite(solved_bad.bone_rotations[b]));
     }
+
+    // Off-screen/unseen seated legs must stay neutral (no karate kick hallucination)
+    BoneSolver seated_solver;
+    PoseEstimate seated = neutral;
+    seated.screen[LM_LEFT_KNEE].visibility = 0.05f;
+    seated.screen[LM_RIGHT_KNEE].visibility = 0.05f;
+    seated.screen[LM_LEFT_ANKLE].visibility = 0.05f;
+    seated.screen[LM_RIGHT_ANKLE].visibility = 0.05f;
+    seated.world[LM_LEFT_KNEE] = {0.40f, 0.0f, -0.20f};
+    seated.world[LM_LEFT_ANKLE] = {0.40f, 0.40f, -0.20f};
+    SolvedPose solved_seated = seated_solver.solve(seated, 1.0f / 60.0f);
+    JAW_NEAR(std::fabs(solved_seated.bone_rotations[BONE_THIGH_L].w), 1.0f, 1e-4f);
+    JAW_NEAR(std::fabs(solved_seated.bone_rotations[BONE_CALF_L].w), 1.0f, 1e-4f);
+    JAW_NEAR(std::fabs(solved_seated.bone_rotations[BONE_THIGH_R].w), 1.0f, 1e-4f);
+    JAW_NEAR(std::fabs(solved_seated.bone_rotations[BONE_CALF_R].w), 1.0f, 1e-4f);
 }
 
 JAW_TEST(gait_detector_classifies_idle_walk_run_and_crouch) {

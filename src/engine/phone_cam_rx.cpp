@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -107,6 +108,22 @@ bool PhoneCamRx::get_latest_frame(CameraFrame& out_frame, uint64_t& last_seen_id
     return !out_frame.rgb24.empty();
 }
 
+void PhoneCamRx::send_feedback(bool left_pinch, bool right_pinch, float strength, float depth_m, float yaw_deg) {
+    uint8_t pkt[16]{};
+    pkt[0] = 'J'; pkt[1] = 'A'; pkt[2] = 'W'; pkt[3] = 'P';
+    pkt[4] = left_pinch ? 1u : 0u;
+    pkt[5] = right_pinch ? 1u : 0u;
+    const uint16_t sq = static_cast<uint16_t>(std::clamp(strength, 0.0f, 1.0f) * 1000.0f);
+    const int16_t dcm = static_cast<int16_t>(std::clamp(depth_m * 100.0f, -500.0f, 500.0f));
+    const int16_t ydeg = static_cast<int16_t>(std::clamp(yaw_deg, -180.0f, 180.0f));
+    std::memcpy(pkt + 6, &sq, 2);
+    std::memcpy(pkt + 8, &dcm, 2);
+    std::memcpy(pkt + 10, &ydeg, 2);
+    std::lock_guard<std::mutex> lock(fb_mutex_);
+    std::memcpy(fb_pkt_, pkt, sizeof(pkt));
+    fb_dirty_ = true;
+}
+
 void PhoneCamRx::server_loop(uint16_t port) {
     const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_ok = SUCCEEDED(hr_com);
@@ -192,6 +209,20 @@ void PhoneCamRx::server_loop(uint16_t port) {
                     ++frame_id_;
                 }
                 frames_rx_.fetch_add(1);
+            }
+            // Send latest JAWP world/pinch status back over the same TCP socket
+            uint8_t out_fb[16]{};
+            bool has_fb = false;
+            {
+                std::lock_guard<std::mutex> lock(fb_mutex_);
+                if (fb_dirty_) {
+                    std::memcpy(out_fb, fb_pkt_, 16);
+                    fb_dirty_ = false;
+                    has_fb = true;
+                }
+            }
+            if (has_fb) {
+                (void)send(client, reinterpret_cast<const char*>(out_fb), 16, 0);
             }
         }
 

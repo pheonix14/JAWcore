@@ -9,7 +9,7 @@ namespace jaw {
 namespace {
 
 constexpr float kWindowSec = 1.8f;
-constexpr float kMinHoldSec = 0.18f;
+constexpr float kMinHoldSec = 0.28f;
 constexpr float kMinCrossingGapSec = 0.15f;
 
 float estimate_cadence_hz(const std::vector<float>& times, const std::vector<float>& signal, float deadzone) {
@@ -352,11 +352,11 @@ GaitMetrics GaitDetector::update(const PoseEstimate& pose, float timestamp_sec, 
     const bool fast_exit_idle =
         candidate == ActionState::Idle &&
         (current_action_ == ActionState::Walk || current_action_ == ActionState::Run) &&
-        smoothed_cadence_ < 0.50f && pending_count_ >= 2;
+        smoothed_cadence_ < 0.45f && pending_count_ >= 4;
     const bool confirmed =
         (candidate == ActionState::Jump && pending_count_ >= 2) ||
-        (candidate == ActionState::Idle && pending_count_ >= 2) ||
-        (pending_count_ >= 3);
+        (candidate == ActionState::Idle && pending_count_ >= 4) ||
+        (pending_count_ >= 4);
 
     if (candidate != current_action_ && (fast_exit_idle || (confirmed && state_hold_sec_ >= kMinHoldSec))) {
         current_action_ = candidate;

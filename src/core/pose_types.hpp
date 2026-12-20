@@ -122,6 +122,10 @@ struct PoseEstimate {
     float bbox_y1 = 0.0f;
     float bbox_x2 = 0.0f;
     float bbox_y2 = 0.0f;
+    float depth_offset_m = 0.0f; // +forward (toward camera), -backward (away)
+    float body_yaw_deg = 0.0f;   // smooth torso turn angle (-75..+75 deg)
+    float head_yaw_deg = 0.0f;   // smooth head turn angle relative to shoulders
+    float head_pitch_deg = 0.0f; // smooth head tilt up/down
     std::array<Landmark, kNumPoseLandmarks> screen{};
     std::array<Vec3, kNumPoseLandmarks> world{};
 };
@@ -130,6 +134,10 @@ struct SolvedPose {
     bool valid = false;
     bool calibrated = false;
     float confidence = 0.0f;
+    float depth_offset_m = 0.0f;
+    float body_yaw_deg = 0.0f;
+    float head_yaw_deg = 0.0f;
+    float head_pitch_deg = 0.0f;
     std::array<Quat, kNumSolvedBones> bone_rotations{};
     std::array<Vec3, kNumPoseLandmarks> world_ue{};
     Vec3 hip_center_screen{};

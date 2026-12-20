@@ -54,6 +54,7 @@ if(JAW_BUILD_APP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/onnx_pose_en
     endif()
 
     add_library(jaw_engine STATIC
+        src/engine/onnx_rtmo_engine.cpp
         src/engine/onnx_pose_engine.cpp
         src/engine/onnx_hand_engine.cpp
         src/engine/camera_mf.cpp

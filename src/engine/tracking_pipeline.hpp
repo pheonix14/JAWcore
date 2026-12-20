@@ -28,6 +28,7 @@ enum class HandInputMode : uint8_t {
 
 struct PipelineConfig {
     int camera_index = 0;
+    std::string rtmo_model_path;
     std::string person_model_path;
     std::string pose_model_path;
     std::string palm_model_path;
@@ -37,6 +38,7 @@ struct PipelineConfig {
     uint16_t phone_port = 11237u;
     bool prefer_gpu_directml = true;
     bool enable_mic = true;
+    bool enable_depth_fb = true;
     HandInputMode hand_mode = HandInputMode::PhoneCam;
 };
 
@@ -84,6 +86,7 @@ public:
     void set_debug_json(bool enabled) { debug_json_.store(enabled); }
     void set_hand_mode(HandInputMode mode) { hand_mode_.store(static_cast<int>(mode)); }
     void set_mic_enabled(bool enabled) { mic_enabled_.store(enabled); }
+    void set_depth_fb_enabled(bool enabled) { depth_fb_enabled_.store(enabled); }
     void update_udp_target(const std::string& host, uint16_t port);
 
     UiSnapshot snapshot() const;
@@ -97,6 +100,7 @@ private:
     std::atomic<bool> debug_json_{false};
     std::atomic<int> hand_mode_{static_cast<int>(HandInputMode::PhoneCam)};
     std::atomic<bool> mic_enabled_{true};
+    std::atomic<bool> depth_fb_enabled_{true};
 
     mutable std::mutex cfg_mutex_;
     std::string pending_host_ = "127.0.0.1";

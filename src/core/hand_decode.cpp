@@ -227,37 +227,22 @@ void GrabDetector::update(HandPoseEstimate& hand) {
 
     const Vec3 wrist = hand.world[HLM_WRIST];
     const float palm_size = std::max(0.02f, length(hand.world[HLM_MIDDLE_MCP] - wrist));
+    // Pinch-only grab detection (thumb tip to index tip) with hysteresis
     const float pinch_idx = length(hand.world[HLM_THUMB_TIP] - hand.world[HLM_INDEX_TIP]) / palm_size;
-    const float pinch_mid = length(hand.world[HLM_THUMB_TIP] - hand.world[HLM_MIDDLE_TIP]) / palm_size;
-    const float min_pinch = std::min(pinch_idx, pinch_mid);
-
-    // Fist curl ratio: average tip-to-wrist / mcp-to-wrist (< 1.15 means fingers curled inward)
-    auto curl_ratio = [&](int mcp, int tip) -> float {
-        const float d_mcp = std::max(0.01f, length(hand.world[static_cast<size_t>(mcp)] - wrist));
-        const float d_tip = length(hand.world[static_cast<size_t>(tip)] - wrist);
-        return d_tip / d_mcp;
-    };
-    const float avg_ratio = 0.25f * (
-        curl_ratio(HLM_INDEX_MCP, HLM_INDEX_TIP) +
-        curl_ratio(HLM_MIDDLE_MCP, HLM_MIDDLE_TIP) +
-        curl_ratio(HLM_RING_MCP, HLM_RING_TIP) +
-        curl_ratio(HLM_PINKY_MCP, HLM_PINKY_TIP));
-    const float fist_curl = std::clamp((1.85f - avg_ratio) / 0.85f, 0.0f, 1.0f);
-    const float pinch_strength = std::clamp((0.85f - min_pinch) / 0.55f, 0.0f, 1.0f);
-    const float target_strength = std::max(pinch_strength, fist_curl);
+    const float pinch_strength = std::clamp((0.85f - pinch_idx) / 0.55f, 0.0f, 1.0f);
 
     if (!grabbing_) {
-        if (min_pinch < 0.44f || fist_curl > 0.72f) {
+        if (pinch_idx < 0.44f) {
             grabbing_ = true;
         }
     } else {
-        if (min_pinch > 0.62f && fist_curl < 0.52f) {
+        if (pinch_idx > 0.62f) {
             grabbing_ = false;
         }
     }
 
-    strength_ = strength_ * 0.55f + target_strength * 0.45f;
-    hand.pinch_ratio = std::clamp(min_pinch, 0.0f, 4.0f);
+    strength_ = strength_ * 0.55f + pinch_strength * 0.45f;
+    hand.pinch_ratio = std::clamp(pinch_idx, 0.0f, 4.0f);
     hand.is_grabbing = grabbing_;
     hand.grab_strength = std::clamp(strength_, 0.0f, 1.0f);
 }

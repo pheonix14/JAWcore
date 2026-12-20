@@ -24,6 +24,9 @@ private:
 
     bool calibrated_ = false;
     std::array<Quat, kNumSolvedBones> neutral_rotations_{};
+    std::array<Quat, kNumSolvedBones> smoothed_rotations_{};
+    bool has_smoothed_rot_ = false;
+    std::array<int, kNumSolvedBones> bone_miss_frames_{};
     std::array<OneEuroFilter3D, kNumPoseLandmarks> world_filters_{};
     std::array<Vec3, kNumPoseLandmarks> last_good_ue_{};
     std::array<bool, kNumPoseLandmarks> has_last_good_{};

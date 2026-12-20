@@ -657,6 +657,14 @@ PoseEstimate OnnxPoseEngine::infer(
         if (run_person_detector(rgb24, width, height, best, stats.detect_ms)) {
             stats.det_score = best.score;
             roi = roi_from_person(best, 1.25f);
+            // Reject implausibly tiny false-positive boxes on close-up webcams
+            if (roi.size_px < static_cast<float>(height) * 0.40f && !stabilizer_.has_roi()) {
+                stats.used_center_fallback = true;
+                roi = {static_cast<float>(width) * 0.5f,
+                       static_cast<float>(height) * 0.5f,
+                       static_cast<float>(std::max(width, height)) * 1.05f,
+                       0.0f};
+            }
             stabilizer_.seed_roi(roi, width, height);
             roi = stabilizer_.current_roi();
             frames_since_detect_ = 0;
@@ -685,19 +693,32 @@ PoseEstimate OnnxPoseEngine::infer(
     if ((!raw.valid || raw.confidence < needed_conf) && !stats.used_detector) {
         PersonDetection best{};
         stats.used_detector = true;
+        PoseRoi retry_roi{};
+        bool have_retry = false;
         if (run_person_detector(rgb24, width, height, best, stats.detect_ms)) {
             stats.det_score = best.score;
             const PoseRoi det_roi = roi_from_person(best, 1.25f);
-            float retry_ms = 0.0f;
-            PoseEstimate retry = run_pose_estimator(rgb24, width, height, det_roi, retry_ms);
-            stats.pose_ms += retry_ms;
-            if (retry.valid && retry.confidence > raw.confidence) {
-                raw = retry;
-                stats.raw_pose_conf = retry.confidence;
-                stats.roi = det_roi;
-                stabilizer_.seed_roi(det_roi, width, height);
-                frames_since_detect_ = 0;
+            if (det_roi.size_px >= static_cast<float>(height) * 0.40f) {
+                retry_roi = det_roi;
+                have_retry = true;
             }
+        }
+        if (!have_retry) {
+            stats.used_center_fallback = true;
+            retry_roi = {static_cast<float>(width) * 0.5f,
+                         static_cast<float>(height) * 0.5f,
+                         static_cast<float>(std::max(width, height)) * 1.0f,
+                         0.0f};
+        }
+        float retry_ms = 0.0f;
+        PoseEstimate retry = run_pose_estimator(rgb24, width, height, retry_roi, retry_ms);
+        stats.pose_ms += retry_ms;
+        if (retry.valid && retry.confidence >= needed_conf && retry.confidence > raw.confidence + 0.15f) {
+            raw = retry;
+            stats.raw_pose_conf = retry.confidence;
+            stats.roi = retry_roi;
+            stabilizer_.seed_roi(retry_roi, width, height);
+            frames_since_detect_ = 0;
         }
     }
 

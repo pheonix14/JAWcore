@@ -178,7 +178,8 @@ PoseRoi roi_from_landmarks(const PoseEstimate& prev, float enlarge) {
     const float span_x = max_x - min_x;
     const float span_y = max_y - min_y;
     const float torso_len = length(mid_shoulder - mid_hip);
-    const float size_px = std::max({span_x, span_y, torso_len * 2.8f, 128.0f}) * enlarge;
+    // Use generous torso multiple (4.2x) so raised/outstretched arms and hands stay inside the ROI
+    const float size_px = std::max({span_x, span_y, torso_len * 4.2f, 128.0f}) * enlarge;
     // Only tilt ROI slightly when torso is well-separated; avoid spinning on noisy close-ups
     float angle = 0.0f;
     if (torso_len > 30.0f) {
@@ -264,6 +265,18 @@ PoseEstimate decode_pose_landmarks(
     out.bbox_y1 = std::clamp(min_y - pad_h, 0.0f, static_cast<float>(img_h));
     out.bbox_x2 = std::clamp(max_x + pad_w, 0.0f, static_cast<float>(img_w));
     out.bbox_y2 = std::clamp(max_y + pad_h, 0.0f, static_cast<float>(img_h));
+
+    // Reject degenerate skinny vertical sleeve/doorframe false locks when head is absent
+    const float span_w = max_x - min_x;
+    const float span_h = max_y - min_y;
+    const bool head_seen =
+        out.screen[LM_NOSE].visibility >= 0.45f ||
+        out.screen[LM_LEFT_EAR].visibility >= 0.45f ||
+        out.screen[LM_RIGHT_EAR].visibility >= 0.45f;
+    if (span_h > 80.0f && span_w < span_h * 0.14f && !head_seen) {
+        return {};
+    }
+
     out.confidence = std::clamp(raw_conf, 0.0f, 1.0f);
     out.valid = true;
     return out;

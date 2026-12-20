@@ -61,7 +61,8 @@ LetterboxResult letterbox_rgb_nchw_normalized(
     out.scale = scale;
     out.pad_x = static_cast<float>(pad_left) / scale;
     out.pad_y = static_cast<float>(pad_top) / scale;
-    out.data.assign(plane_size * 3u, signed_range ? -1.0f : 0.0f);
+    // Matches opencv_zoo mp_persondet.py: shift to [-1,1] first, then pad borders with constant 0.0f.
+    out.data.assign(plane_size * 3u, 0.0f);
     const float inv_255 = 1.0f / 255.0f;
 
     for (int dy = 0; dy < resized_h; ++dy) {

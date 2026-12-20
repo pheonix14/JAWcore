@@ -33,6 +33,8 @@ public:
     uint64_t frames_received() const { return frames_rx_.load(); }
 
     bool get_latest_frame(CameraFrame& out_frame, uint64_t& last_seen_id);
+    // Queue lightweight 16-byte JAWP world/pinch feedback sent back over the same TCP socket.
+    void send_feedback(bool left_pinch, bool right_pinch, float strength, float depth_m, float yaw_deg);
 
 private:
     void server_loop(uint16_t port);
@@ -41,6 +43,10 @@ private:
     std::atomic<bool> connected_{false};
     std::atomic<uint64_t> frames_rx_{0};
     std::thread thread_;
+
+    std::mutex fb_mutex_;
+    uint8_t fb_pkt_[16]{};
+    bool fb_dirty_ = false;
 
     std::mutex frame_mutex_;
     CameraFrame latest_;

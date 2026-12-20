@@ -9,13 +9,13 @@ namespace {
 
 PoseRoi clamp_roi(PoseRoi r, int img_w, int img_h) {
     const float max_dim = static_cast<float>(std::max({img_w, img_h, 256}));
-    const float min_size = 160.0f;
-    r.size_px = std::clamp(std::isfinite(r.size_px) ? r.size_px : max_dim, min_size, max_dim * 1.8f);
+    const float min_size = std::max(160.0f, static_cast<float>(img_h) * 0.42f);
+    r.size_px = std::clamp(std::isfinite(r.size_px) ? r.size_px : max_dim, min_size, max_dim * 1.15f);
     if (!std::isfinite(r.cx)) r.cx = static_cast<float>(img_w) * 0.5f;
     if (!std::isfinite(r.cy)) r.cy = static_cast<float>(img_h) * 0.5f;
     if (!std::isfinite(r.angle_rad)) r.angle_rad = 0.0f;
-    r.cx = std::clamp(r.cx, -static_cast<float>(img_w) * 0.25f, static_cast<float>(img_w) * 1.25f);
-    r.cy = std::clamp(r.cy, -static_cast<float>(img_h) * 0.25f, static_cast<float>(img_h) * 1.25f);
+    r.cx = std::clamp(r.cx, 0.0f, static_cast<float>(std::max(1, img_w)));
+    r.cy = std::clamp(r.cy, 0.0f, static_cast<float>(std::max(1, img_h)));
     return r;
 }
 
