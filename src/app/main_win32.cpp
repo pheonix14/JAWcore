@@ -1,6 +1,7 @@
 #include "app/renderer_gdi.hpp"
 #include "core/logger.hpp"
 #include "engine/camera_mf.hpp"
+#include "engine/onnx_hand_engine.hpp"
 #include "engine/onnx_pose_engine.hpp"
 #include "engine/tracking_pipeline.hpp"
 
@@ -30,6 +31,8 @@ constexpr int kIdBtnApply = 108;
 constexpr int kIdBtnOpenLog = 109;
 constexpr int kIdBtnClearLog = 110;
 constexpr int kIdLogBox = 111;
+constexpr int kIdHandCombo = 112;
+constexpr int kIdChkMic = 113;
 
 struct AppState {
     jaw::TrackingPipeline pipeline;
@@ -42,14 +45,17 @@ struct AppState {
     std::chrono::steady_clock::time_point last_paint_tp = std::chrono::steady_clock::now();
 
     HWND hwnd_cam = nullptr;
+    HWND hwnd_hand = nullptr;
     HWND hwnd_start = nullptr;
     HWND hwnd_calib = nullptr;
     HWND hwnd_mirror = nullptr;
+    HWND hwnd_mic = nullptr;
     HWND hwnd_json = nullptr;
     HWND hwnd_host = nullptr;
     HWND hwnd_port = nullptr;
     HWND hwnd_apply = nullptr;
     HWND hwnd_lbl_cam = nullptr;
+    HWND hwnd_lbl_hand = nullptr;
     HWND hwnd_lbl_udp = nullptr;
     HWND hwnd_lbl_log = nullptr;
     HWND hwnd_btn_open_log = nullptr;
@@ -135,14 +141,17 @@ void refresh_log_box() {
 int run_model_self_test(const std::string& exe_dir) {
     const std::string person = resolve_model_path(exe_dir, "person_detection_mediapipe_2023mar.onnx");
     const std::string pose = resolve_model_path(exe_dir, "pose_estimation_mediapipe_2023mar.onnx");
-    std::printf("JAW self-test:\n  person_model=%s\n  pose_model=%s\n", person.c_str(), pose.c_str());
+    const std::string palm = resolve_model_path(exe_dir, "palm_detection_mediapipe_2023feb.onnx");
+    const std::string hand = resolve_model_path(exe_dir, "handpose_estimation_mediapipe_2023feb.onnx");
+    std::printf("JAWcore v2 self-test:\n  person_model=%s\n  pose_model=%s\n  palm_model=%s\n  hand_model=%s\n",
+                person.c_str(), pose.c_str(), palm.c_str(), hand.c_str());
 
     jaw::OnnxPoseEngine engine;
     if (!engine.initialize(person, pose, true)) {
-        std::printf("SELF-TEST FAIL: %s\n", engine.last_error().c_str());
+        std::printf("SELF-TEST FAIL (body): %s\n", engine.last_error().c_str());
         return 1;
     }
-    std::printf("  models=%s\n", engine.describe_models().c_str());
+    std::printf("  body=%s\n", engine.describe_models().c_str());
 
     std::vector<uint8_t> img(640 * 480 * 3, 24);
     jaw::InferenceStats stats{};
@@ -150,11 +159,24 @@ int run_model_self_test(const std::string& exe_dir) {
     float pose_probe_ms = 0.0f;
     (void)engine.probe_pose_roi(img.data(), 640, 480, jaw::PoseRoi{320.0f, 240.0f, 256.0f, 0.0f}, pose_probe_ms);
     if (!engine.last_error().empty()) {
-        std::printf("SELF-TEST FAIL: %s\n", engine.last_error().c_str());
+        std::printf("SELF-TEST FAIL (body infer): %s\n", engine.last_error().c_str());
         return 1;
     }
-    std::printf("  infer_detect_ms=%.2f infer_pose_probe_ms=%.2f used_detector=%d fallback=%d\n",
-                stats.detect_ms, pose_probe_ms, stats.used_detector ? 1 : 0, stats.used_center_fallback ? 1 : 0);
+    std::printf("  body_detect_ms=%.2f body_pose_probe_ms=%.2f\n", stats.detect_ms, pose_probe_ms);
+
+    jaw::OnnxHandEngine hand_engine;
+    if (!hand_engine.initialize(palm, hand, true)) {
+        std::printf("SELF-TEST FAIL (hand): %s\n", hand_engine.last_error().c_str());
+        return 1;
+    }
+    std::printf("  hand=%s\n", hand_engine.describe_models().c_str());
+    jaw::HandInferStats hstats{};
+    hand_engine.probe_models(img.data(), 640, 480, hstats);
+    if (!hand_engine.last_error().empty()) {
+        std::printf("SELF-TEST FAIL (hand infer): %s\n", hand_engine.last_error().c_str());
+        return 1;
+    }
+    std::printf("  hand_palm_ms=%.2f hand_pose_probe_ms=%.2f\n", hstats.detect_ms, hstats.hand_ms);
 
     const auto cams = jaw::CameraMF::enumerate_cameras();
     std::printf("  cameras_found=%zu\n", cams.size());
@@ -170,23 +192,26 @@ void layout_controls(int cw, int ch) {
     const int x = (cw - kSidePanelWidth) + 14;
     const int w = kSidePanelWidth - 28;
 
-    MoveWindow(g_app->hwnd_lbl_cam, x, 198, w, 18, TRUE);
-    MoveWindow(g_app->hwnd_cam, x, 218, w, 200, TRUE);
-    MoveWindow(g_app->hwnd_start, x, 250, w, 32, TRUE);
-    MoveWindow(g_app->hwnd_calib, x, 288, w, 30, TRUE);
-    MoveWindow(g_app->hwnd_mirror, x, 324, w / 2, 22, TRUE);
-    MoveWindow(g_app->hwnd_json, x + w / 2, 324, w / 2, 22, TRUE);
-    MoveWindow(g_app->hwnd_lbl_udp, x, 354, w, 18, TRUE);
-    MoveWindow(g_app->hwnd_host, x, 374, w - 82, 24, TRUE);
-    MoveWindow(g_app->hwnd_port, x + w - 76, 374, 76, 24, TRUE);
-    MoveWindow(g_app->hwnd_apply, x, 404, w, 26, TRUE);
+    MoveWindow(g_app->hwnd_lbl_cam, x, 208, w, 16, TRUE);
+    MoveWindow(g_app->hwnd_cam, x, 226, w, 160, TRUE);
+    MoveWindow(g_app->hwnd_lbl_hand, x, 256, w, 16, TRUE);
+    MoveWindow(g_app->hwnd_hand, x, 274, w, 120, TRUE);
+    MoveWindow(g_app->hwnd_start, x, 306, w, 30, TRUE);
+    MoveWindow(g_app->hwnd_calib, x, 342, w, 28, TRUE);
+    MoveWindow(g_app->hwnd_mirror, x, 376, w / 3 + 12, 22, TRUE);
+    MoveWindow(g_app->hwnd_mic, x + w / 3 + 12, 376, w / 3 - 8, 22, TRUE);
+    MoveWindow(g_app->hwnd_json, x + (2 * w) / 3 + 6, 376, w / 3 - 6, 22, TRUE);
+    MoveWindow(g_app->hwnd_lbl_udp, x, 404, w, 16, TRUE);
+    MoveWindow(g_app->hwnd_host, x, 422, w - 82, 24, TRUE);
+    MoveWindow(g_app->hwnd_port, x + w - 76, 422, 76, 24, TRUE);
+    MoveWindow(g_app->hwnd_apply, x, 452, w, 24, TRUE);
 
-    const int log_header_y = 442;
+    const int log_header_y = 486;
     MoveWindow(g_app->hwnd_lbl_log, x, log_header_y + 4, 96, 18, TRUE);
     MoveWindow(g_app->hwnd_btn_open_log, x + w - 146, log_header_y, 70, 22, TRUE);
     MoveWindow(g_app->hwnd_btn_clear_log, x + w - 70, log_header_y, 70, 22, TRUE);
     const int log_y = log_header_y + 26;
-    const int log_h = std::max(80, ch - log_y - 32);
+    const int log_h = std::max(72, ch - log_y - 32);
     MoveWindow(g_app->hwnd_log_box, x, log_y, w, log_h, TRUE);
 }
 
@@ -194,6 +219,8 @@ void start_tracking_from_ui() {
     if (!g_app) return;
     int cam_idx = static_cast<int>(SendMessageW(g_app->hwnd_cam, CB_GETCURSEL, 0, 0));
     if (cam_idx < 0) cam_idx = 0;
+    int hand_idx = static_cast<int>(SendMessageW(g_app->hwnd_hand, CB_GETCURSEL, 0, 0));
+    if (hand_idx < 0 || hand_idx > 2) hand_idx = 1;
 
     std::string host = get_window_text_utf8(g_app->hwnd_host);
     if (host.empty()) host = "127.0.0.1";
@@ -204,13 +231,18 @@ void start_tracking_from_ui() {
     cfg.camera_index = cam_idx;
     cfg.person_model_path = resolve_model_path(g_app->exe_dir, "person_detection_mediapipe_2023mar.onnx");
     cfg.pose_model_path = resolve_model_path(g_app->exe_dir, "pose_estimation_mediapipe_2023mar.onnx");
+    cfg.palm_model_path = resolve_model_path(g_app->exe_dir, "palm_detection_mediapipe_2023feb.onnx");
+    cfg.hand_model_path = resolve_model_path(g_app->exe_dir, "handpose_estimation_mediapipe_2023feb.onnx");
     cfg.udp_host = host;
     cfg.udp_port = port;
     cfg.prefer_gpu_directml = true;
+    cfg.enable_mic = (SendMessageW(g_app->hwnd_mic, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.hand_mode = static_cast<jaw::HandInputMode>(hand_idx);
 
     g_app->pipeline.set_mirror(SendMessageW(g_app->hwnd_mirror, BM_GETCHECK, 0, 0) == BST_CHECKED);
     g_app->pipeline.set_debug_json(SendMessageW(g_app->hwnd_json, BM_GETCHECK, 0, 0) == BST_CHECKED);
     g_app->pipeline.start(cfg);
+    g_app->last_btn_running = true;
     SetWindowTextW(g_app->hwnd_start, L"STOP TRACKING");
 }
 
@@ -232,11 +264,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return h;
             };
 
-            g_app->hwnd_lbl_cam = make(L"STATIC", L"Camera Device", 0, 0, g_app->ui_font);
+            g_app->hwnd_lbl_cam = make(L"STATIC", L"Body Camera", 0, 0, g_app->ui_font);
             g_app->hwnd_cam = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kIdCamCombo, g_app->ui_font);
+            g_app->hwnd_lbl_hand = make(L"STATIC", L"Hand/Grab Input (GPU)", 0, 0, g_app->ui_font);
+            g_app->hwnd_hand = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kIdHandCombo, g_app->ui_font);
+            SendMessageW(g_app->hwnd_hand, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Off"));
+            SendMessageW(g_app->hwnd_hand, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Phone Cam (TCP :11237)"));
+            SendMessageW(g_app->hwnd_hand, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Laptop Webcam (Local Test)"));
+            SendMessageW(g_app->hwnd_hand, CB_SETCURSEL, 1, 0);
+
             g_app->hwnd_start = make(L"BUTTON", L"START TRACKING", BS_PUSHBUTTON, kIdBtnStart, g_app->ui_font);
             g_app->hwnd_calib = make(L"BUTTON", L"CALIBRATE NEUTRAL POSE", BS_PUSHBUTTON, kIdBtnCalib, g_app->ui_font);
-            g_app->hwnd_mirror = make(L"BUTTON", L"Mirror Preview", BS_AUTOCHECKBOX, kIdChkMirror, g_app->ui_font);
+            g_app->hwnd_mirror = make(L"BUTTON", L"Mirror", BS_AUTOCHECKBOX, kIdChkMirror, g_app->ui_font);
+            g_app->hwnd_mic = make(L"BUTTON", L"Mic Spk", BS_AUTOCHECKBOX, kIdChkMic, g_app->ui_font);
             g_app->hwnd_json = make(L"BUTTON", L"Log JSON", BS_AUTOCHECKBOX, kIdChkJson, g_app->ui_font);
             g_app->hwnd_lbl_udp = make(L"STATIC", L"UDP Target (Host / Port)", 0, 0, g_app->ui_font);
             g_app->hwnd_host = make(L"EDIT", L"127.0.0.1", WS_BORDER | ES_AUTOHSCROLL, kIdEditHost, g_app->ui_font);
@@ -251,6 +291,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 kIdLogBox, g_app->mono_font);
 
             SendMessageW(g_app->hwnd_mirror, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(g_app->hwnd_mic, BM_SETCHECK, BST_CHECKED, 0);
 
             g_app->cameras = jaw::CameraMF::enumerate_cameras();
             if (g_app->cameras.empty()) {
@@ -348,6 +389,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == kIdChkMirror) {
                 g_app->pipeline.set_mirror(
                     SendMessageW(g_app->hwnd_mirror, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            } else if (id == kIdChkMic) {
+                g_app->pipeline.set_mic_enabled(
+                    SendMessageW(g_app->hwnd_mic, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            } else if (id == kIdHandCombo && HIWORD(wp) == CBN_SELCHANGE) {
+                const int sel = static_cast<int>(SendMessageW(g_app->hwnd_hand, CB_GETCURSEL, 0, 0));
+                if (sel >= 0 && sel <= 2) {
+                    g_app->pipeline.set_hand_mode(static_cast<jaw::HandInputMode>(sel));
+                }
             } else if (id == kIdChkJson) {
                 g_app->pipeline.set_debug_json(
                     SendMessageW(g_app->hwnd_json, BM_GETCHECK, 0, 0) == BST_CHECKED);

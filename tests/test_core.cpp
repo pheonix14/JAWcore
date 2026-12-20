@@ -1,7 +1,9 @@
 #include "test_framework.hpp"
 
+#include "core/audio_level.hpp"
 #include "core/bone_solver.hpp"
 #include "core/gait_detector.hpp"
+#include "core/hand_decode.hpp"
 #include "core/image_ops.hpp"
 #include "core/logger.hpp"
 #include "core/math_types.hpp"
@@ -208,6 +210,11 @@ JAW_TEST(mediapipe_anchors_sigmoid_nms_and_derotate) {
     raw_lm[11 * 5 + 1] = 128.0f;
     raw_lm[11 * 5 + 3] = 10.0f;
     raw_lm[11 * 5 + 4] = 10.0f;
+    // Landmark 28 (right ankle) off-screen below bottom edge (y = 512 > 480) -> suppressed
+    raw_lm[LM_RIGHT_ANKLE * 5 + 0] = 128.0f;
+    raw_lm[LM_RIGHT_ANKLE * 5 + 1] = 400.0f;
+    raw_lm[LM_RIGHT_ANKLE * 5 + 3] = 10.0f;
+    raw_lm[LM_RIGHT_ANKLE * 5 + 4] = 10.0f;
     PoseRoi roi{320.0f, 240.0f, 256.0f, 0.0f};
     auto pose = decode_pose_landmarks(raw_lm.data(), 0.9f, raw_world.data(), roi, 640, 480, 0.5f);
     JAW_CHECK(pose.valid);
@@ -216,6 +223,17 @@ JAW_TEST(mediapipe_anchors_sigmoid_nms_and_derotate) {
     JAW_NEAR(pose.screen[11].x, 384.0f, 1e-3f);
     JAW_NEAR(pose.screen[11].y, 240.0f, 1e-3f);
     JAW_CHECK(pose.screen[0].visibility > 0.99f);
+    JAW_CHECK(pose.screen[LM_RIGHT_ANKLE].visibility <= 0.11f);
+    JAW_CHECK(pose.screen[LM_RIGHT_ANKLE].presence <= 0.11f);
+    // Bottom-edge pinned ankle (y = 476 in 480px frame, within 8px border) -> suppressed
+    PoseRoi roi_low{320.0f, 240.0f, 512.0f, 0.0f};
+    raw_lm[LM_LEFT_ANKLE * 5 + 0] = 128.0f;
+    raw_lm[LM_LEFT_ANKLE * 5 + 1] = 246.0f;
+    raw_lm[LM_LEFT_ANKLE * 5 + 3] = 10.0f;
+    raw_lm[LM_LEFT_ANKLE * 5 + 4] = 10.0f;
+    auto pose_low = decode_pose_landmarks(raw_lm.data(), 0.9f, raw_world.data(), roi_low, 640, 480, 0.5f);
+    JAW_CHECK(pose_low.screen[LM_LEFT_ANKLE].visibility <= 0.11f);
+    JAW_CHECK(pose_low.screen[LM_LEFT_ANKLE].presence <= 0.11f);
 }
 
 JAW_TEST(bone_solver_calibration_arm_raise_and_nan_safety) {
@@ -330,6 +348,74 @@ JAW_TEST(gait_detector_classifies_idle_walk_run_and_crouch) {
         m_shift = g_shift.update(p, i * dt, dt);
     }
     JAW_CHECK(m_shift.action == ActionState::Idle);
+
+    // Hand waving / signing with cropped legs and steady shoulders must stay IDLE (reproduces hand_want.mkv)
+    GaitDetector g_wave;
+    GaitMetrics m_wave{};
+    for (int i = 0; i < 60; ++i) {
+        const float t = i * dt;
+        const float s = std::sin(2.0f * kPi * 1.6f * t);
+        PoseEstimate p = base;
+        p.screen[LM_LEFT_ANKLE].visibility = 0.1f;
+        p.screen[LM_RIGHT_ANKLE].visibility = 0.1f;
+        p.screen[LM_LEFT_SHOULDER].y = 140.0f;
+        p.screen[LM_RIGHT_SHOULDER].y = 140.0f;
+        p.screen[LM_LEFT_HIP].y = 260.0f;
+        p.screen[LM_RIGHT_HIP].y = 260.0f;
+        p.world[LM_LEFT_WRIST].z = -0.25f * s;
+        p.world[LM_RIGHT_WRIST].z = 0.25f * s;
+        m_wave = g_wave.update(p, t, dt);
+    }
+    JAW_CHECK(m_wave.action == ActionState::Idle);
+
+    // Waist-up hallucinated legs (invisible history, then brief visible flicker + monotonic shoulder drift)
+    GaitDetector g_halluc;
+    GaitMetrics m_halluc{};
+    for (int i = 0; i < 32; ++i) {
+        const float t = i * dt;
+        PoseEstimate p = base;
+        const float alt = (i % 2 == 0) ? 0.15f : -0.15f;
+        p.world[LM_LEFT_ANKLE].y = 0.86f + alt;
+        p.world[LM_RIGHT_ANKLE].y = 0.86f - alt;
+        p.world[LM_LEFT_KNEE].y = 0.44f + alt;
+        p.world[LM_RIGHT_KNEE].y = 0.44f - alt;
+        p.screen[LM_LEFT_ANKLE].visibility = 0.15f;
+        p.screen[LM_RIGHT_ANKLE].visibility = 0.15f;
+        m_halluc = g_halluc.update(p, t, dt);
+        JAW_CHECK(m_halluc.action == ActionState::Idle);
+    }
+    // Brief high-vis flicker after noisy invisible history must NOT spike into RUN
+    for (int i = 32; i < 35; ++i) {
+        const float t = i * dt;
+        PoseEstimate p = base;
+        p.screen[LM_LEFT_ANKLE].visibility = 0.90f;
+        p.screen[LM_RIGHT_ANKLE].visibility = 0.90f;
+        m_halluc = g_halluc.update(p, t, dt);
+        JAW_CHECK(m_halluc.action == ActionState::Idle);
+    }
+
+    // High visibility but low presence ankles + linear upward shoulder drift while signing -> IDLE
+    GaitDetector g_pres;
+    GaitMetrics m_pres{};
+    for (int i = 0; i < 60; ++i) {
+        const float t = i * dt;
+        const float s = std::sin(2.0f * kPi * 1.6f * t);
+        PoseEstimate p = base;
+        p.screen[LM_LEFT_ANKLE].visibility = 0.95f;
+        p.screen[LM_RIGHT_ANKLE].visibility = 0.95f;
+        p.screen[LM_LEFT_ANKLE].presence = 0.20f;
+        p.screen[LM_RIGHT_ANKLE].presence = 0.20f;
+        p.screen[LM_LEFT_SHOULDER].y = 180.0f - i * 0.7f;
+        p.screen[LM_RIGHT_SHOULDER].y = 180.0f - i * 0.7f;
+        p.screen[LM_LEFT_HIP].y = 320.0f - i * 0.7f;
+        p.screen[LM_RIGHT_HIP].y = 320.0f - i * 0.7f;
+        p.world[LM_LEFT_ANKLE].y = 0.86f + 0.14f * s;
+        p.world[LM_RIGHT_ANKLE].y = 0.86f - 0.14f * s;
+        p.world[LM_LEFT_WRIST].z = -0.25f * s;
+        p.world[LM_RIGHT_WRIST].z = 0.25f * s;
+        m_pres = g_pres.update(p, t, dt);
+        JAW_CHECK(m_pres.action == ActionState::Idle);
+    }
 }
 
 JAW_TEST(udp_protocol_roundtrip_corruption_and_loopback) {
@@ -463,6 +549,115 @@ JAW_TEST(tracking_stabilizer_hysteresis_and_grace_hold) {
     out = stab.update(lost_raw, 640, 480, &st);
     JAW_CHECK(!out.valid);
     JAW_CHECK(st == TrackStatus::Lost);
+}
+
+JAW_TEST(pose_edges_exclude_eyes_and_mouth) {
+    JAW_CHECK(kSkeletonEdges.size() == 18);
+    for (const auto& e : kSkeletonEdges) {
+        JAW_CHECK(!is_face_detail_landmark(e.first));
+        JAW_CHECK(!is_face_detail_landmark(e.second));
+    }
+    JAW_CHECK(is_face_detail_landmark(LM_LEFT_EYE));
+    JAW_CHECK(is_face_detail_landmark(LM_MOUTH_LEFT));
+    JAW_CHECK(!is_face_detail_landmark(LM_NOSE));
+}
+
+JAW_TEST(audio_level_envelope_gate_attack_release) {
+    AudioLevelEnvelope env(0.02f, 4.0f);
+    std::vector<int16_t> quiet(320, 100); // ~0.003 RMS < gate
+    JAW_NEAR(env.update_pcm16(quiet.data(), quiet.size()), 0.0f, 1e-4f);
+
+    std::vector<int16_t> loud(320, 8000); // ~0.244 RMS
+    const float v1 = env.update_pcm16(loud.data(), loud.size());
+    JAW_CHECK(v1 > 0.4f);
+
+    const float v_rel = env.update_pcm16(quiet.data(), quiet.size());
+    JAW_CHECK(v_rel < v1 && v_rel > 0.0f);
+}
+
+JAW_TEST(hand_decode_anchors_nms_and_grab_hysteresis) {
+    const auto anchors = generate_palm_anchors();
+    JAW_CHECK(anchors.size() == 2016);
+    if (anchors.size() == 2016) {
+        JAW_NEAR(anchors[0].x, 1.0f / 48.0f, 1e-5f);
+        JAW_NEAR(anchors[1152].x, 1.0f / 24.0f, 1e-5f);
+    }
+
+    // Open hand vs pinched/grabbing hand with hysteresis
+    HandPoseEstimate hand;
+    hand.valid = true;
+    hand.confidence = 0.9f;
+    hand.world[HLM_WRIST] = {0.0f, 0.0f, 0.0f};
+    hand.world[HLM_MIDDLE_MCP] = {0.0f, -0.10f, 0.0f};
+    hand.world[HLM_INDEX_MCP] = {-0.03f, -0.09f, 0.0f};
+    hand.world[HLM_RING_MCP] = {0.03f, -0.09f, 0.0f};
+    hand.world[HLM_PINKY_MCP] = {0.05f, -0.08f, 0.0f};
+    // Open extended fingers
+    hand.world[HLM_THUMB_TIP] = {-0.08f, -0.10f, 0.0f};
+    hand.world[HLM_INDEX_TIP] = {-0.04f, -0.19f, 0.0f};
+    hand.world[HLM_MIDDLE_TIP] = {0.0f, -0.20f, 0.0f};
+    hand.world[HLM_RING_TIP] = {0.04f, -0.19f, 0.0f};
+    hand.world[HLM_PINKY_TIP] = {0.07f, -0.16f, 0.0f};
+
+    GrabDetector gd;
+    gd.update(hand);
+    JAW_CHECK(!hand.is_grabbing);
+    JAW_CHECK(hand.grab_strength < 0.25f);
+
+    // Pinch thumb & index together (ratio ~0.2 < 0.44) -> GRAB
+    hand.world[HLM_THUMB_TIP] = {-0.02f, -0.12f, 0.0f};
+    hand.world[HLM_INDEX_TIP] = {-0.02f, -0.10f, 0.0f};
+    gd.update(hand);
+    JAW_CHECK(hand.is_grabbing);
+
+    // Slightly widen to 0.50 (inside hysteresis band 0.44..0.62) -> stays GRAB
+    hand.world[HLM_THUMB_TIP] = {-0.05f, -0.12f, 0.0f};
+    hand.world[HLM_INDEX_TIP] = {0.0f, -0.12f, 0.0f};
+    gd.update(hand);
+    JAW_CHECK(hand.is_grabbing);
+
+    // Wide open -> releases GRAB
+    hand.world[HLM_THUMB_TIP] = {-0.09f, -0.08f, 0.0f};
+    hand.world[HLM_INDEX_TIP] = {-0.03f, -0.20f, 0.0f};
+    gd.update(hand);
+    JAW_CHECK(!hand.is_grabbing);
+}
+
+JAW_TEST(udp_v2_and_hand_packet_roundtrip_and_corruption) {
+    SolvedPose pose;
+    pose.valid = true;
+    pose.confidence = 0.88f;
+    pose.bone_rotations.fill(identity_quat());
+    pose.gait.action = ActionState::Run;
+    pose.gait.speed = 0.90f;
+
+    std::array<HandPoseEstimate, 2> hands{};
+    hands[1].valid = true;
+    hands[1].is_grabbing = true;
+    hands[1].grab_strength = 0.93f;
+    hands[1].pinch_ratio = 0.22f;
+    hands[1].world[HLM_WRIST] = {0.1f, 0.2f, -0.3f};
+
+    JawPosePacketV2 v2 = build_packet_v2(pose, hands, 0.67f, 77u, 999999ull);
+    auto bytes = encode_packet_v2(v2);
+    JAW_CHECK(bytes.size() == sizeof(JawPosePacketV2));
+    JawPosePacketV2 dec{};
+    JAW_CHECK(decode_packet_v2(bytes.data(), bytes.size(), dec));
+    JAW_CHECK(dec.seq == 77u);
+    JAW_NEAR(dec.speaking_level, 0.67f, 1e-4f);
+    JAW_CHECK(dec.hand_valid[0] == 0);
+    JAW_CHECK(dec.hand_valid[1] == 1 && dec.hand_grabbing[1] == 1);
+    JAW_NEAR(dec.hand_grab_strength[1], 0.93f, 1e-4f);
+    auto bad = bytes;
+    bad[10] ^= 0x55u;
+    JAW_CHECK(!decode_packet_v2(bad.data(), bad.size(), dec));
+
+    JawHandPacketV1 hp = build_hand_packet(hands[1], 1, 77u, 999999ull);
+    auto hbytes = encode_hand_packet(hp);
+    JawHandPacketV1 hdec{};
+    JAW_CHECK(decode_hand_packet(hbytes.data(), hbytes.size(), hdec));
+    JAW_CHECK(hdec.hand_index == 1 && hdec.is_grabbing == 1);
+    JAW_NEAR(hdec.grab_strength, 0.93f, 1e-4f);
 }
 
 int main() {

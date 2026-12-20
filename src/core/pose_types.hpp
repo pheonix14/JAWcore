@@ -136,8 +136,13 @@ struct SolvedPose {
     GaitMetrics gait{};
 };
 
-// Skeleton edges for 2D overlay visualization
-inline constexpr std::array<std::pair<int, int>, 23> kSkeletonEdges = {{
+// Skeleton edges for 2D overlay visualization (body + limbs + hands only; no eye/mouth tracking)
+inline bool is_face_detail_landmark(int idx) {
+    return (idx >= LM_LEFT_EYE_INNER && idx <= LM_RIGHT_EYE_OUTER) ||
+           idx == LM_MOUTH_LEFT || idx == LM_MOUTH_RIGHT;
+}
+
+inline constexpr std::array<std::pair<int, int>, 18> kSkeletonEdges = {{
     {LM_LEFT_SHOULDER, LM_RIGHT_SHOULDER},
     {LM_LEFT_SHOULDER, LM_LEFT_HIP},
     {LM_RIGHT_SHOULDER, LM_RIGHT_HIP},
@@ -155,12 +160,7 @@ inline constexpr std::array<std::pair<int, int>, 23> kSkeletonEdges = {{
     {LM_RIGHT_HIP, LM_RIGHT_KNEE},
     {LM_RIGHT_KNEE, LM_RIGHT_ANKLE},
     {LM_RIGHT_ANKLE, LM_RIGHT_HEEL},
-    {LM_RIGHT_ANKLE, LM_RIGHT_FOOT_INDEX},
-    {LM_LEFT_EAR, LM_LEFT_EYE},
-    {LM_LEFT_EYE, LM_NOSE},
-    {LM_NOSE, LM_RIGHT_EYE},
-    {LM_RIGHT_EYE, LM_RIGHT_EAR},
-    {LM_MOUTH_LEFT, LM_MOUTH_RIGHT}
+    {LM_RIGHT_ANKLE, LM_RIGHT_FOOT_INDEX}
 }};
 
 } // namespace jaw

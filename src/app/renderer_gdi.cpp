@@ -241,6 +241,7 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
             }
 
             for (int i = 0; i < kNumPoseLandmarks; ++i) {
+                if (is_face_detail_landmark(i)) continue;
                 const auto& lm = snap.raw_pose.screen[static_cast<size_t>(i)];
                 if (lm.visibility < 0.25f) continue;
                 const POINT pt = to_px(lm.x, lm.y);
@@ -254,6 +255,39 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
                 SelectObject(dc, op3);
                 DeleteObject(jbr);
                 DeleteObject(jpen);
+            }
+        }
+
+        // Overlay 21-point hand skeletons + GRAB ring when hand tracking runs on webcam
+        if (snap.hands_from_webcam) {
+            for (size_t hi = 0; hi < 2; ++hi) {
+                const auto& h = snap.hands[hi];
+                if (!h.valid) continue;
+                const COLORREF hcol = h.is_grabbing ? RGB(245, 176, 65) : RGB(66, 214, 245);
+                HPEN hpen = CreatePen(PS_SOLID, 2, hcol);
+                HGDIOBJ op = SelectObject(dc, hpen);
+                for (const auto& e : kHandEdges) {
+                    const POINT pa = to_px(h.screen[static_cast<size_t>(e.first)].x,
+                                           h.screen[static_cast<size_t>(e.first)].y);
+                    const POINT pb = to_px(h.screen[static_cast<size_t>(e.second)].x,
+                                           h.screen[static_cast<size_t>(e.second)].y);
+                    MoveToEx(dc, pa.x, pa.y, nullptr);
+                    LineTo(dc, pb.x, pb.y);
+                }
+                SelectObject(dc, op);
+                DeleteObject(hpen);
+                if (h.is_grabbing) {
+                    const POINT tip = to_px(h.screen[HLM_INDEX_TIP].x, h.screen[HLM_INDEX_TIP].y);
+                    HBRUSH gbr = CreateSolidBrush(RGB(245, 176, 65));
+                    HPEN gp = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+                    HGDIOBJ ob = SelectObject(dc, gbr);
+                    HGDIOBJ op2 = SelectObject(dc, gp);
+                    Ellipse(dc, tip.x - 8, tip.y - 8, tip.x + 8, tip.y + 8);
+                    SelectObject(dc, ob);
+                    SelectObject(dc, op2);
+                    DeleteObject(gbr);
+                    DeleteObject(gp);
+                }
             }
         }
         HPEN bp = CreatePen(PS_SOLID, 1, kBorder);
@@ -327,24 +361,29 @@ void RendererGDI::render(HDC target_dc, const RECT& client_rect, const UiSnapsho
     draw_text_w(dc, to_wide("Status: " + snap.status_text), {px, 38, px + pw, 62}, st_col, font_body_,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    const RECT stats_box{px, 66, px + pw, 186};
+    const RECT stats_box{px, 64, px + pw, 200};
     draw_round_box(dc, stats_box, 8, RGB(16, 19, 28), kBorder);
 
-    char stats_buf[384];
+    const char* hl_str = snap.hands[0].valid ? (snap.hands[0].is_grabbing ? "GRAB" : "OPEN") : "--";
+    const char* hr_str = snap.hands[1].valid ? (snap.hands[1].is_grabbing ? "GRAB" : "OPEN") : "--";
+    char stats_buf[512];
     std::snprintf(stats_buf, sizeof(stats_buf),
                   "FPS:      %.1f  |  Infer: %.1f ms\n"
-                  "Mode:     %s (%s)\n"
                   "Provider: %s\n"
                   "Track:    %s  (raw %.2f)\n"
+                  "Hands:    L=%s R=%s (Phone:%s)\n"
+                  "Mic/Spk:  %.0f%% (%s)\n"
                   "UDP Sent: %llu (err %llu)\n"
-                  "Calib:    %s  |  JAW1 v1",
+                  "Calib:    %s  |  JAW2 + JAWH",
                   snap.fps,
                   snap.infer_ms,
-                  snap.used_detector ? "det+pose" : "track",
-                  snap.raw_pose.valid ? "ok" : "--",
                   snap.ep_name.empty() ? "Pending" : snap.ep_name.c_str(),
                   track_state_label(snap.track_status),
                   snap.raw_pose_conf,
+                  hl_str, hr_str,
+                  snap.phone_connected ? "ON" : "WAIT",
+                  snap.speaking_level * 100.0f,
+                  snap.mic_active ? "LIVE" : "OFF",
                   static_cast<unsigned long long>(snap.packets_sent),
                   static_cast<unsigned long long>(snap.send_errors),
                   snap.calibrated ? "YES" : "NO");

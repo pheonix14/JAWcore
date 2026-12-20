@@ -2,6 +2,7 @@
 
 #include "core/bone_solver.hpp"
 #include "core/gait_detector.hpp"
+#include "core/hand_decode.hpp"
 #include "core/pose_types.hpp"
 #include "core/signal_sender.hpp"
 #include "core/tracking_stabilizer.hpp"
@@ -9,6 +10,7 @@
 #include "engine/camera_mf.hpp"
 #include "engine/onnx_pose_engine.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -18,13 +20,24 @@
 
 namespace jaw {
 
+enum class HandInputMode : uint8_t {
+    Off = 0,
+    PhoneCam = 1,
+    LaptopWebcam = 2
+};
+
 struct PipelineConfig {
     int camera_index = 0;
     std::string person_model_path;
     std::string pose_model_path;
+    std::string palm_model_path;
+    std::string hand_model_path;
     std::string udp_host = "127.0.0.1";
     uint16_t udp_port = kDefaultUdpPort;
+    uint16_t phone_port = 11237u;
     bool prefer_gpu_directml = true;
+    bool enable_mic = true;
+    HandInputMode hand_mode = HandInputMode::PhoneCam;
 };
 
 struct UiSnapshot {
@@ -34,9 +47,15 @@ struct UiSnapshot {
     std::vector<uint8_t> rgb24;
     PoseEstimate raw_pose{};
     SolvedPose solved{};
+    std::array<HandPoseEstimate, 2> hands{};
+    bool hands_from_webcam = false;
     PoseRoi roi{};
     TrackStatus track_status = TrackStatus::Searching;
     float raw_pose_conf = 0.0f;
+    float speaking_level = 0.0f;
+    bool mic_active = false;
+    bool phone_connected = false;
+    uint64_t phone_frames_rx = 0;
     bool used_detector = false;
     float fps = 0.0f;
     float infer_ms = 0.0f;
@@ -63,6 +82,8 @@ public:
     void request_calibrate();
     void set_mirror(bool enabled) { mirror_.store(enabled); }
     void set_debug_json(bool enabled) { debug_json_.store(enabled); }
+    void set_hand_mode(HandInputMode mode) { hand_mode_.store(static_cast<int>(mode)); }
+    void set_mic_enabled(bool enabled) { mic_enabled_.store(enabled); }
     void update_udp_target(const std::string& host, uint16_t port);
 
     UiSnapshot snapshot() const;
@@ -74,6 +95,8 @@ private:
     std::atomic<bool> calibrate_requested_{false};
     std::atomic<bool> mirror_{true};
     std::atomic<bool> debug_json_{false};
+    std::atomic<int> hand_mode_{static_cast<int>(HandInputMode::PhoneCam)};
+    std::atomic<bool> mic_enabled_{true};
 
     mutable std::mutex cfg_mutex_;
     std::string pending_host_ = "127.0.0.1";
