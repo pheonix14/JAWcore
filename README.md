@@ -2,7 +2,10 @@
 
 Native Windows C++17 real-time full-body, hand/grab, and speaking-level tracking desktop application that reads your webcam (plus optional thin-client phone camera), draws a live confidence-colored skeleton + hand/grab overlay with an interactive 3D mannequin, and streams compact binary UDP tracking packets (`JawPosePacketV2` + `JawHandPacketV1`, backward-compatible with `JawPosePacketV1`) ready for Unreal Engine 5.8 (Phase 2).
 
-No web app, no Electron, no Python runtime, and no emojis.
+No web app, no Electron, no Python runtime.
+
+BUILT SPECIALLY FOR JAWO AND JAWO2. UPDATES SOON!!!!
+
 
 ## What v2 Includes
 - `jaw.exe`: Native Win32 GUI application with embedded custom icon (`assets/jaw.ico`), single-stage **`RTMO-s`** (`Apache-2.0`, DirectML GPU) body tracking with automatic BlazePose fallback, `Depth F/B` toggle (`[-0.80, +0.80] m`), front/back body-turning yaw detection, extra-stable head smoothing, forward-arm Z prior so crossed hands stay in front of the torso, **pinch-only** 21-point hand grab detection (`thumb_tip` to `index_tip` hysteresis), custom cel-shaded manhwa **3D human Z-buffered rig** (drag to orbit, wheel to zoom, double-click to reset), timestamped file + live UI logger (`build\logs\jaw.log`), `Mic` WinMM RMS speaking-level meter, `Hand/Grab Input` selector (`Off`, `Phone Cam (TCP :11237)` with bidirectional `JAWP` pinch/depth/yaw feedback, `Laptop Webcam`), and live UDP sender (`127.0.0.1:11236`).
