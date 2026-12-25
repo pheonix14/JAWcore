@@ -10,6 +10,7 @@
 #include "core/mediapipe_decode.hpp"
 #include "core/one_euro_filter.hpp"
 #include "core/pose_types.hpp"
+#include "core/room_depth.hpp"
 #include "core/signal_sender.hpp"
 #include "core/tracking_stabilizer.hpp"
 #include "core/udp_protocol.hpp"
@@ -701,6 +702,134 @@ JAW_TEST(headset_pov_pinch_and_grace_hold) {
     // 3rd dropped frame releases cleanly
     gd.update(dropped);
     JAW_CHECK(!dropped.is_grabbing);
+}
+
+JAW_TEST(quest_pinch_analog_ramp_and_hysteresis) {
+    GrabDetector gd;
+    auto make_hand = [](float tip_dist_ratio) {
+        HandPoseEstimate h;
+        h.valid = true;
+        h.world[HLM_WRIST] = {0.0f, 0.0f, 0.0f};
+        h.world[HLM_MIDDLE_MCP] = {0.0f, -0.10f, 0.0f};
+        h.world[HLM_INDEX_MCP] = {-0.035f, -0.09f, 0.0f};
+        h.world[HLM_PINKY_MCP] = {0.035f, -0.09f, 0.0f};
+        h.world[HLM_THUMB_TIP] = {0.0f, -0.12f, 0.0f};
+        h.world[HLM_INDEX_TIP] = {tip_dist_ratio * 0.10f, -0.12f, 0.0f};
+        h.screen[HLM_WRIST] = {200.0f, 300.0f, 0.0f};
+        h.screen[HLM_MIDDLE_MCP] = {200.0f, 200.0f, 0.0f};
+        h.screen[HLM_INDEX_MCP] = {165.0f, 210.0f, 0.0f};
+        h.screen[HLM_PINKY_MCP] = {235.0f, 210.0f, 0.0f};
+        h.screen[HLM_THUMB_TIP] = {200.0f, 180.0f, 0.0f};
+        h.screen[HLM_INDEX_TIP] = {200.0f + tip_dist_ratio * 100.0f, 180.0f, 0.0f};
+        return h;
+    };
+
+    // Open hand: low strength, not grabbing
+    HandPoseEstimate h = make_hand(0.95f);
+    gd.update(h);
+    JAW_CHECK(!h.is_grabbing);
+    JAW_CHECK(h.grab_strength < 0.15f);
+
+    // Approaching pinch (analog ramp rises smoothly before triggering!)
+    h = make_hand(0.58f);
+    gd.update(h);
+    JAW_CHECK(!h.is_grabbing);
+    const float mid_strength = h.grab_strength;
+    JAW_CHECK(mid_strength > 0.2f);
+
+    // Borderline 0.44 needs 2 frames (debounces grazing noise)
+    h = make_hand(0.44f);
+    gd.update(h);
+    JAW_CHECK(!h.is_grabbing);
+    h = make_hand(0.44f);
+    gd.update(h);
+    JAW_CHECK(h.is_grabbing);
+    JAW_CHECK(h.grab_strength > mid_strength);
+
+    // Stays latched inside hysteresis band (0.60 < 0.66)
+    h = make_hand(0.60f);
+    gd.update(h);
+    JAW_CHECK(h.is_grabbing);
+
+    // Releases cleanly past 0.66
+    h = make_hand(0.75f);
+    gd.update(h);
+    JAW_CHECK(!h.is_grabbing);
+}
+
+JAW_TEST(room_depth_close_range_never_orange_or_red) {
+    RoomDepthEstimator est;
+
+    // 1. Frame 1 normal distance with hips on screen (torso=150, sh=110)
+    RoomDepthInput normal{};
+    normal.frame_w = 640.0f; normal.frame_h = 480.0f;
+    normal.bbox_w = 190.0f; normal.bbox_h = 320.0f;
+    normal.shoulder_w_px = 110.0f; normal.torso_px = 150.0f;
+    normal.shoulders_valid = true; normal.hips_on_screen = true;
+    auto r0 = est.update(normal);
+    JAW_CHECK(classify_room_zone(r0.depth_m, r0.is_close_override, 0u) == 0u);
+
+    // 2. User steps SUPER CLOSE: hips cropped off bottom, shoulders fill lens!
+    RoomDepthInput close{};
+    close.frame_w = 640.0f; close.frame_h = 480.0f;
+    close.bbox_w = 390.0f; close.bbox_h = 440.0f;
+    close.shoulder_w_px = 210.0f; close.torso_px = 0.0f;
+    close.shoulders_valid = true; close.hips_on_screen = false;
+    auto r1 = est.update(close);
+    JAW_CHECK(r1.is_close_override);
+    JAW_CHECK(r1.depth_m >= 0.25f);
+    // Even if previous zone was latched at RUN(2), leaning close MUST snap back to GREEN SAFE(0)!
+    JAW_CHECK(classify_room_zone(r1.depth_m, r1.is_close_override, 2u) == 0u);
+
+    // 3. Super close & turned 50 deg sideways with cropped hips -> STILL GREEN SAFE(0)!
+    RoomDepthInput close_turned = close;
+    close_turned.shoulder_w_px = 115.0f;
+    close_turned.body_yaw_deg = 50.0f;
+    close_turned.bbox_w = 320.0f; close_turned.bbox_h = 410.0f;
+    auto r2 = est.update(close_turned);
+    JAW_CHECK(r2.depth_m > 0.0f);
+    JAW_CHECK(classify_room_zone(r2.depth_m, r2.is_close_override, 3u) == 0u);
+
+    // 4. Separate fresh estimator starting super close on frame 1, then settling slightly back
+    RoomDepthEstimator est_close_start;
+    auto rc0 = est_close_start.update(close);
+    JAW_CHECK(rc0.is_close_override);
+    auto rc1 = est_close_start.update(normal);
+    JAW_CHECK(rc1.depth_m > -0.18f);
+    JAW_CHECK(classify_room_zone(rc1.depth_m, rc1.is_close_override, 0u) == 0u);
+
+    // 5. Stepping genuinely FAR back (hips on screen, tiny torso & shoulders) -> WALK then RUN then EDGE
+    RoomDepthInput far_walk = normal;
+    far_walk.torso_px = 118.0f; far_walk.shoulder_w_px = 86.0f;
+    far_walk.bbox_w = 130.0f; far_walk.bbox_h = 220.0f;
+    auto rw = est.update(far_walk);
+    JAW_CHECK(rw.depth_m < -0.18f);
+    JAW_CHECK(classify_room_zone(rw.depth_m, rw.is_close_override, 0u) == 1u);
+
+    RoomDepthInput far_run = normal;
+    far_run.torso_px = 106.0f; far_run.shoulder_w_px = 78.0f;
+    far_run.bbox_w = 112.0f; far_run.bbox_h = 195.0f;
+    auto rr = est.update(far_run);
+    JAW_CHECK(rr.depth_m <= -0.42f && rr.depth_m > -0.72f);
+    JAW_CHECK(classify_room_zone(rr.depth_m, rr.is_close_override, 1u) == 2u);
+
+    RoomDepthInput far_edge = normal;
+    far_edge.torso_px = 90.0f; far_edge.shoulder_w_px = 64.0f;
+    far_edge.bbox_w = 95.0f; far_edge.bbox_h = 165.0f;
+    auto re = est.update(far_edge);
+    JAW_CHECK(re.depth_m <= -0.72f);
+    JAW_CHECK(classify_room_zone(re.depth_m, re.is_close_override, 2u) == 3u);
+
+    // 6. Ring Manager scale widens/shrinks thresholds dynamically
+    JAW_CHECK(classify_room_zone(-0.26f, false, 0u, 1.0f) == 1u); // WALK at 1.0x
+    JAW_CHECK(classify_room_zone(-0.26f, false, 0u, 1.8f) == 0u); // SAFE at 1.8x (walk=-0.324m)
+    JAW_CHECK(classify_room_zone(-0.26f, false, 0u, 0.5f) == 2u); // RUN at 0.5x (run=-0.21m)
+
+    // 7. Scanned room baseline locks cleanly
+    RoomDepthEstimator scanned;
+    scanned.apply_scanned_baseline(160.0f, 118.0f, 640.0f, 480.0f);
+    auto rs = scanned.update(normal);
+    JAW_CHECK(rs.depth_m < 0.05f && rs.depth_m > -0.18f);
 }
 
 int main() {

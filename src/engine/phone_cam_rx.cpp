@@ -137,6 +137,68 @@ void PhoneCamRx::send_feedback(bool left_pinch, bool right_pinch, float strength
     pkt[21] = 0u; pkt[22] = 0u; pkt[23] = 0u;
     std::lock_guard<std::mutex> lock(fb_mutex_);
     std::memcpy(fb_pkt_, pkt, sizeof(pkt));
+    fb_len_ = sizeof(pkt);
+    fb_dirty_ = true;
+}
+
+std::array<uint8_t, 100> PhoneCamRx::encode_hand_mesh_packet(
+    const HandPoseEstimate& left, const HandPoseEstimate& right,
+    int frame_w, int frame_h, float depth_m, float yaw_deg) {
+    auto q255 = [](float v) -> uint8_t {
+        return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+    };
+    std::array<uint8_t, 100> pkt{};
+    pkt[0] = 'J'; pkt[1] = 'A'; pkt[2] = 'W'; pkt[3] = 'M';
+    pkt[4] = (left.valid && left.is_grabbing) ? 1u : 0u;
+    pkt[5] = (right.valid && right.is_grabbing) ? 1u : 0u;
+    pkt[6] = left.valid ? q255(left.grab_strength) : 0u;
+    pkt[7] = right.valid ? q255(right.grab_strength) : 0u;
+    const int16_t dcm = static_cast<int16_t>(std::clamp(depth_m * 100.0f, -500.0f, 500.0f));
+    const int16_t ydeg = static_cast<int16_t>(std::clamp(yaw_deg, -180.0f, 180.0f));
+    std::memcpy(pkt.data() + 8, &dcm, 2);
+    std::memcpy(pkt.data() + 10, &ydeg, 2);
+    pkt[12] = static_cast<uint8_t>((left.valid ? 1u : 0u) | (right.valid ? 2u : 0u));
+    pkt[13] = left.valid ? q255(left.confidence) : 0u;
+    pkt[14] = right.valid ? q255(right.confidence) : 0u;
+    pkt[15] = 0u;
+
+    const float inv_w = 1.0f / static_cast<float>(std::max(1, frame_w));
+    const float inv_h = 1.0f / static_cast<float>(std::max(1, frame_h));
+    auto pack_joints = [&](const HandPoseEstimate& h, size_t offset) {
+        if (!h.valid) return;
+        for (int j = 0; j < kNumHandLandmarks; ++j) {
+            pkt[offset + static_cast<size_t>(j) * 2 + 0] = q255(h.screen[static_cast<size_t>(j)].x * inv_w);
+            pkt[offset + static_cast<size_t>(j) * 2 + 1] = q255(h.screen[static_cast<size_t>(j)].y * inv_h);
+        }
+    };
+    pack_joints(left, 16);
+    pack_joints(right, 58);
+    return pkt;
+}
+
+void PhoneCamRx::send_hand_mesh(const HandPoseEstimate& left, const HandPoseEstimate& right,
+                                int frame_w, int frame_h, float depth_m, float yaw_deg,
+                                uint8_t room_zone, float room_lat_m, float room_depth_m,
+                                float ring_scale, uint8_t scan_pct, bool scanned) {
+    const auto pkt = encode_hand_mesh_packet(left, right, frame_w, frame_h, depth_m, yaw_deg);
+    const float sc = std::clamp(ring_scale, 0.40f, 2.50f);
+    // 12-byte JZN2: zone + room lat/dep + live Ring Manager thresholds (walk/run/edge cm) + scan progress
+    uint8_t jzn[12]{};
+    jzn[0] = 'J'; jzn[1] = 'Z'; jzn[2] = 'N'; jzn[3] = '2';
+    jzn[4] = room_zone;
+    const int8_t lat_cm = static_cast<int8_t>(std::clamp(room_lat_m * 100.0f, -125.0f, 125.0f));
+    const int8_t dep_cm = static_cast<int8_t>(std::clamp(room_depth_m * 100.0f, -125.0f, 125.0f));
+    jzn[5] = static_cast<uint8_t>(lat_cm);
+    jzn[6] = static_cast<uint8_t>(dep_cm);
+    jzn[7] = static_cast<uint8_t>(std::clamp(18.0f * sc, 10.0f, 180.0f)); // walk cm
+    jzn[8] = static_cast<uint8_t>(std::clamp(42.0f * sc, 20.0f, 210.0f)); // run cm
+    jzn[9] = static_cast<uint8_t>(std::clamp(72.0f * sc, 35.0f, 250.0f)); // edge cm
+    jzn[10] = static_cast<uint8_t>(std::min<int>(100, scan_pct));
+    jzn[11] = scanned ? 1u : 0u;
+    std::lock_guard<std::mutex> lock(fb_mutex_);
+    std::memcpy(fb_pkt_, pkt.data(), pkt.size());
+    std::memcpy(fb_pkt_ + pkt.size(), jzn, sizeof(jzn));
+    fb_len_ = pkt.size() + sizeof(jzn);
     fb_dirty_ = true;
 }
 
@@ -226,19 +288,21 @@ void PhoneCamRx::server_loop(uint16_t port) {
                 }
                 frames_rx_.fetch_add(1);
             }
-            // Send latest 24-byte JAWQ pinch + 2-dot coordinates back over the same TCP socket
-            uint8_t out_fb[24]{};
+            // Send latest JAWM (100B) + JZN2 (12B) feedback back over TCP
+            uint8_t out_fb[116]{};
+            size_t out_len = 0;
             bool has_fb = false;
             {
                 std::lock_guard<std::mutex> lock(fb_mutex_);
-                if (fb_dirty_) {
-                    std::memcpy(out_fb, fb_pkt_, sizeof(out_fb));
+                if (fb_dirty_ && fb_len_ > 0 && fb_len_ <= sizeof(out_fb)) {
+                    std::memcpy(out_fb, fb_pkt_, fb_len_);
+                    out_len = fb_len_;
                     fb_dirty_ = false;
                     has_fb = true;
                 }
             }
             if (has_fb) {
-                (void)send(client, reinterpret_cast<const char*>(out_fb), sizeof(out_fb), 0);
+                (void)send(client, reinterpret_cast<const char*>(out_fb), static_cast<int>(out_len), 0);
             }
         }
 

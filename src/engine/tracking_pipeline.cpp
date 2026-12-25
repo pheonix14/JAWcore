@@ -1,6 +1,7 @@
 #include "engine/tracking_pipeline.hpp"
 
 #include "core/logger.hpp"
+#include "core/room_depth.hpp"
 #include "engine/mic_winmm.hpp"
 #include "engine/onnx_hand_engine.hpp"
 #include "engine/onnx_rtmo_engine.hpp"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 
 namespace jaw {
 
@@ -55,6 +57,10 @@ void TrackingPipeline::stop() {
 
 void TrackingPipeline::request_calibrate() {
     calibrate_requested_.store(true);
+}
+
+void TrackingPipeline::request_room_scan() {
+    room_scan_requested_.store(true);
 }
 
 void TrackingPipeline::update_udp_target(const std::string& host, uint16_t port) {
@@ -140,7 +146,26 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
     }
     Logger::instance().info("UDP", "Streaming JAW2 + JAWH to " + cfg.udp_host + ":" + std::to_string(cfg.udp_port));
 
+    UdpSender oregion_sender;
+    const bool oregion_ok = oregion_sender.configure("127.0.0.1", 11243);
+    if (oregion_ok) {
+        Logger::instance().info("OREGION", "Streaming JBDY room-body fusion to JAWS OREGION 127.0.0.1:11243");
+    }
+
     BoneSolver bone_solver;
+    bool has_room_base = false;
+    float room_lat_base = 0.5f;
+    float room_hip_y_base = 0.55f;
+    bool has_prev_step_y = false;
+    float prev_hip_yn = 0.5f;
+    float prev_knee_yn = 0.7f;
+    float prev_sh_yn = 0.35f;
+    float step_energy_ema = 0.0f;
+    float room_lat_ema = 0.0f;
+    float room_h_ema = 0.0f;
+    uint8_t room_zone_state = 0; // 0=IDLE(green close/normal), 1=WALK, 2=RUN, 3=EDGE
+    int body_hold_frames = 0;
+    bool prev_body_gate = false;
     CameraFrame frame;
     CameraFrame phone_frame;
     uint64_t last_phone_frame_id = 0;
@@ -149,6 +174,18 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
     int calib_frames = 0;
     int calib_wait_frames = 0;
     std::array<Vec3, kNumPoseLandmarks> calib_sum{};
+
+    // Real-time 36-frame median Room Scan state (scans your standing distance once properly!)
+    bool scan_pending = false;
+    int scan_wait_frames = 0;
+    bool room_scanned = false;
+    uint8_t room_scan_pct = 0;
+    std::vector<float> scan_torso_px, scan_sh_comp, scan_hip_x, scan_hip_y;
+    auto median_of = [](std::vector<float>& v) -> float {
+        if (v.empty()) return 0.0f;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
 
     const auto start_tp = std::chrono::steady_clock::now();
     auto last_tp = start_tp;
@@ -228,21 +265,84 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
             pose = engine.infer(frame.rgb24.data(), frame.width, frame.height, &stats);
         }
 
-        // Hand & grab tracking (runs on laptop GPU using phone camera stream or laptop webcam)
+        // Body-first gate: ONLY run hand detection when a human body is actually detected (with 6-frame hold)!
+        if (pose.valid && pose.confidence >= 0.40f) {
+            body_hold_frames = 6;
+        } else if (body_hold_frames > 0) {
+            --body_hold_frames;
+        }
+        const bool body_gate_ok = (body_hold_frames > 0);
+        if (body_gate_ok != prev_body_gate) {
+            prev_body_gate = body_gate_ok;
+            Logger::instance().info("HAND", body_gate_ok
+                ? "Body locked -> hand detection ENABLED"
+                : "No body -> hand detection PAUSED (prevents background ghosts)");
+        }
+
+        // Smart real-time hand tracking:
+        // - If PhoneCam mode is selected AND phone is streaming, use phone cam.
+        // - If phone is disconnected, automatically fall back to laptop webcam so hands ALWAYS work!
+        // - When no body is locked yet, still run webcam hand inference and accept confident close hands (>=0.70).
         HandInferStats hstats{};
         const HandInputMode hmode = static_cast<HandInputMode>(hand_mode_.load());
         bool hands_on_webcam = false;
-        if (hand_ready && hmode == HandInputMode::PhoneCam) {
-            if (phone_rx.get_latest_frame(phone_frame, last_phone_frame_id)) {
+        const bool try_phone = (hmode == HandInputMode::PhoneCam) && phone_rx.is_connected();
+        if (hand_ready && try_phone) {
+            if (body_gate_ok && phone_rx.get_latest_frame(phone_frame, last_phone_frame_id)) {
                 active_hands = hand_engine.infer(phone_frame.rgb24.data(), phone_frame.width, phone_frame.height, &hstats);
-            } else if (!phone_rx.is_connected()) {
-                active_hands = {};
             }
-        } else if (hand_ready && hmode == HandInputMode::LaptopWebcam) {
+        } else if (hand_ready && (hmode == HandInputMode::LaptopWebcam || hmode == HandInputMode::PhoneCam)) {
             active_hands = hand_engine.infer(frame.rgb24.data(), frame.width, frame.height, &hstats);
+            if (!body_gate_ok) {
+                for (auto& hh : active_hands) {
+                    if (hh.confidence < 0.70f) hh = {};
+                }
+            }
             hands_on_webcam = true;
         } else {
             active_hands = {};
+        }
+
+        // Export latest mirrored real-world camera frame (~10 fps atomic BMP) so UE 5.8 OREGION 2
+        // renders live MR passthrough & analyzes room lighting with zero camera lock conflict!
+        static uint64_t s_exp_cnt = 0;
+        if ((++s_exp_cnt % 2) == 0 && frame.width > 0 && frame.height > 0 &&
+            frame.rgb24.size() == static_cast<size_t>(frame.width * frame.height * 3)) {
+            const char* tmp_bmp = "F:\\JAWP\\oregion2\\Saved\\live_cam.bmp.tmp";
+            const char* dst_bmp = "F:\\JAWP\\oregion2\\Saved\\live_cam.bmp";
+            CreateDirectoryA("F:\\JAWP\\oregion2\\Saved", nullptr);
+            const int ew = frame.width;
+            const int eh = frame.height;
+            const int row_bytes = ((ew * 3 + 3) / 4) * 4;
+            const uint32_t img_bytes = static_cast<uint32_t>(row_bytes * eh);
+            const uint32_t file_bytes = 54u + img_bytes;
+            std::ofstream ofs(tmp_bmp, std::ios::binary | std::ios::trunc);
+            if (ofs) {
+                uint8_t hdr[54]{};
+                hdr[0] = 'B'; hdr[1] = 'M';
+                std::memcpy(hdr + 2, &file_bytes, 4);
+                uint32_t off = 54u; std::memcpy(hdr + 10, &off, 4);
+                uint32_t ih = 40u; std::memcpy(hdr + 14, &ih, 4);
+                std::memcpy(hdr + 18, &ew, 4);
+                int32_t neg_h = -eh; std::memcpy(hdr + 22, &neg_h, 4); // top-down BGR
+                uint16_t pl = 1u, bpp = 24u;
+                std::memcpy(hdr + 26, &pl, 2);
+                std::memcpy(hdr + 28, &bpp, 2);
+                std::memcpy(hdr + 34, &img_bytes, 4);
+                ofs.write(reinterpret_cast<const char*>(hdr), 54);
+                std::vector<uint8_t> row(static_cast<size_t>(row_bytes), 0);
+                for (int y = 0; y < eh; ++y) {
+                    const uint8_t* src = frame.rgb24.data() + static_cast<size_t>(y * ew * 3);
+                    for (int x = 0; x < ew; ++x) {
+                        row[static_cast<size_t>(x) * 3 + 0] = src[x * 3 + 2];
+                        row[static_cast<size_t>(x) * 3 + 1] = src[x * 3 + 1];
+                        row[static_cast<size_t>(x) * 3 + 2] = src[x * 3 + 0];
+                    }
+                    ofs.write(reinterpret_cast<const char*>(row.data()), row_bytes);
+                }
+                ofs.close();
+                MoveFileExA(tmp_bmp, dst_bmp, MOVEFILE_REPLACE_EXISTING);
+            }
         }
 
         for (size_t hi = 0; hi < 2; ++hi) {
@@ -299,7 +399,8 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
                     if (use_rtmo) {
                         rtmo_engine.recalibrate_baseline();
                     }
-                    Logger::instance().info("CALIB", "Calibrated neutral pose + depth baseline from 15 frames");
+                    has_room_base = false;
+                    Logger::instance().info("CALIB", "Calibrated neutral pose + depth + JAWS OREGION room baseline from 15 frames");
                     calib_pending = false;
                 }
             } else if (++calib_wait_frames > 90) {
@@ -368,25 +469,80 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
             s_run_energy = 0.0f;
         }
 
+        if (room_scan_requested_.exchange(false)) {
+            scan_pending = true;
+            scan_wait_frames = 0;
+            room_scan_pct = 0;
+            scan_torso_px.clear();
+            scan_sh_comp.clear();
+            scan_hip_x.clear();
+            scan_hip_y.clear();
+            Logger::instance().info("ROOM", "Room Scan started - stand naturally inside your SAFE spot (36 frames)...");
+        }
+        if (scan_pending) {
+            const auto& slsh = pose.screen[LM_LEFT_SHOULDER];
+            const auto& srsh = pose.screen[LM_RIGHT_SHOULDER];
+            const auto& slhip = pose.screen[LM_LEFT_HIP];
+            const auto& srhip = pose.screen[LM_RIGHT_HIP];
+            const bool s_sh = pose.valid && slsh.visibility >= 0.45f && srsh.visibility >= 0.45f;
+            const bool s_hip = pose.valid && slhip.visibility >= 0.45f && srhip.visibility >= 0.45f &&
+                               slhip.y < static_cast<float>(frame.height) * 0.94f &&
+                               srhip.y < static_cast<float>(frame.height) * 0.94f;
+            if (s_sh) {
+                const float fw_s = static_cast<float>(std::max(1, frame.width));
+                const float fh_s = static_cast<float>(std::max(1, frame.height));
+                const float sh_raw = std::hypot(slsh.x - srsh.x, slsh.y - srsh.y);
+                float y_abs = std::fabs(pose.body_yaw_deg);
+                if (y_abs > 90.0f) y_abs = 180.0f - y_abs;
+                const float cos_y = std::max(0.55f, std::cos(y_abs * 0.0174532925f));
+                scan_sh_comp.push_back(sh_raw / cos_y);
+                if (s_hip) {
+                    const float hx = 0.5f * (slhip.x + srhip.x);
+                    const float hy = 0.5f * (slhip.y + srhip.y);
+                    const float torso = std::hypot(0.5f * (slsh.x + srsh.x) - hx,
+                                                   0.5f * (slsh.y + srsh.y) - hy);
+                    scan_torso_px.push_back(torso);
+                    scan_hip_x.push_back(hx / fw_s);
+                    scan_hip_y.push_back(hy / fh_s);
+                }
+                room_scan_pct = static_cast<uint8_t>(std::min<size_t>(100, (scan_sh_comp.size() * 100) / 36));
+                if (scan_sh_comp.size() >= 36) {
+                    const float med_torso = median_of(scan_torso_px);
+                    const float med_sh = median_of(scan_sh_comp);
+                    if (use_rtmo) {
+                        rtmo_engine.apply_room_scan_baseline(med_torso, med_sh,
+                            static_cast<float>(frame.width), static_cast<float>(frame.height));
+                    }
+                    if (!scan_hip_x.empty()) {
+                        room_lat_base = median_of(scan_hip_x);
+                        room_hip_y_base = median_of(scan_hip_y);
+                        has_room_base = true;
+                    }
+                    room_lat_ema = 0.0f;
+                    room_h_ema = 0.0f;
+                    room_zone_state = 0u;
+                    room_scanned = true;
+                    room_scan_pct = 100;
+                    scan_pending = false;
+                    char sbuf[160];
+                    std::snprintf(sbuf, sizeof(sbuf),
+                        "Room Scan LOCKED (torso=%.0fpx sh=%.0fpx scale=%.2fx)",
+                        med_torso, med_sh, ring_scale_.load());
+                    Logger::instance().info("ROOM", sbuf);
+                }
+            } else if (++scan_wait_frames > 140) {
+                Logger::instance().warn("ROOM", "Room Scan timed out: stand facing the camera cleanly");
+                scan_pending = false;
+                room_scan_pct = 0;
+            }
+        }
+
         if (hand_ready && phone_rx.is_connected()) {
-            const bool lv = active_hands[0].valid;
-            const bool rv = active_hands[1].valid;
-            const bool lp = lv && active_hands[0].is_grabbing;
-            const bool rp = rv && active_hands[1].is_grabbing;
-            const float str = std::max(lv ? active_hands[0].grab_strength : 0.0f,
-                                       rv ? active_hands[1].grab_strength : 0.0f);
-            const float ph_w = static_cast<float>(std::max(1, phone_frame.width));
-            const float ph_h = static_cast<float>(std::max(1, phone_frame.height));
-            const float l_ix = lv ? (active_hands[0].screen[HLM_INDEX_TIP].x / ph_w) : 0.5f;
-            const float l_iy = lv ? (active_hands[0].screen[HLM_INDEX_TIP].y / ph_h) : 0.5f;
-            const float l_tx = lv ? (active_hands[0].screen[HLM_THUMB_TIP].x / ph_w) : 0.5f;
-            const float l_ty = lv ? (active_hands[0].screen[HLM_THUMB_TIP].y / ph_h) : 0.5f;
-            const float r_ix = rv ? (active_hands[1].screen[HLM_INDEX_TIP].x / ph_w) : 0.5f;
-            const float r_iy = rv ? (active_hands[1].screen[HLM_INDEX_TIP].y / ph_h) : 0.5f;
-            const float r_tx = rv ? (active_hands[1].screen[HLM_THUMB_TIP].x / ph_w) : 0.5f;
-            const float r_ty = rv ? (active_hands[1].screen[HLM_THUMB_TIP].y / ph_h) : 0.5f;
-            phone_rx.send_feedback(lp, rp, str, solved.depth_offset_m, solved.body_yaw_deg,
-                                   lv, rv, l_ix, l_iy, l_tx, l_ty, r_ix, r_iy, r_tx, r_ty);
+            phone_rx.send_hand_mesh(active_hands[0], active_hands[1],
+                                    std::max(1, phone_frame.width), std::max(1, phone_frame.height),
+                                    solved.depth_offset_m, solved.body_yaw_deg,
+                                    room_zone_state, room_lat_ema, solved.depth_offset_m,
+                                    ring_scale_.load(), room_scan_pct, room_scanned);
         }
 
         const float speak = want_mic ? mic.speaking_level() : 0.0f;
@@ -403,6 +559,100 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
                 const JawHandPacketV1 hp = build_hand_packet(active_hands[hi], hi, cur_seq, ts_us);
                 const std::vector<uint8_t> hbytes = encode_hand_packet(hp);
                 sender.send(hbytes.data(), hbytes.size());
+            }
+        }
+
+        // JAWS OREGION: emit 44-byte JBDY room-body telemetry to JAWS fusion server (127.0.0.1:11243)
+        if (oregion_ok) {
+            const float fw = static_cast<float>(std::max(1, frame.width));
+            const float fh = static_cast<float>(std::max(1, frame.height));
+            const bool hip_ok = pose.valid &&
+                pose.screen[LM_LEFT_HIP].visibility > 0.35f &&
+                pose.screen[LM_RIGHT_HIP].visibility > 0.35f;
+            const bool legs_ok = hip_ok &&
+                pose.screen[LM_LEFT_KNEE].visibility > 0.35f &&
+                pose.screen[LM_RIGHT_KNEE].visibility > 0.35f;
+            const bool sh_ok = pose.valid &&
+                pose.screen[LM_LEFT_SHOULDER].visibility > 0.35f &&
+                pose.screen[LM_RIGHT_SHOULDER].visibility > 0.35f;
+
+            float lat_m = room_lat_ema;
+            float height_m = room_h_ema;
+            if (hip_ok) {
+                const float hx = (0.5f * (pose.screen[LM_LEFT_HIP].x + pose.screen[LM_RIGHT_HIP].x)) / fw;
+                const float hy = (0.5f * (pose.screen[LM_LEFT_HIP].y + pose.screen[LM_RIGHT_HIP].y)) / fh;
+                if (!has_room_base) {
+                    room_lat_base = hx;
+                    room_hip_y_base = hy;
+                    has_room_base = true;
+                }
+                // Camera horizontal span ~2.6m at typical room distance; vertical ~1.8m (+up).
+                const float raw_lat = std::clamp((hx - room_lat_base) * 2.6f, -2.5f, 2.5f);
+                const float raw_h = std::clamp((room_hip_y_base - hy) * 1.8f, -1.2f, 1.2f);
+                room_lat_ema += (raw_lat - room_lat_ema) * 0.25f;
+                room_h_ema += (raw_h - room_h_ema) * 0.25f;
+                lat_m = room_lat_ema;
+                height_m = room_h_ema;
+
+                const float sh_y = sh_ok ? (0.5f * (pose.screen[LM_LEFT_SHOULDER].y + pose.screen[LM_RIGHT_SHOULDER].y)) / fh : hy;
+                const float kn_y = legs_ok ? (0.5f * (pose.screen[LM_LEFT_KNEE].y + pose.screen[LM_RIGHT_KNEE].y)) / fh : hy;
+                if (has_prev_step_y) {
+                    const float inv_dt = 1.0f / std::max(0.01f, dt);
+                    const float d_hip = std::fabs(hy - prev_hip_yn) * inv_dt;
+                    const float d_sh = sh_ok ? (std::fabs(sh_y - prev_sh_yn) * inv_dt) : 0.0f;
+                    const float d_kn = legs_ok ? (std::fabs(kn_y - prev_knee_yn) * inv_dt) : 0.0f;
+                    // Combine hip/shoulder bounce + alternating knee lift for walk-in-place cadence.
+                    const float inst = std::clamp(d_hip * 1.2f + d_sh * 1.1f + d_kn * 0.9f, 0.0f, 4.0f);
+                    step_energy_ema = step_energy_ema * 0.78f + inst * 0.22f;
+                }
+                prev_hip_yn = hy;
+                prev_sh_yn = sh_y;
+                prev_knee_yn = kn_y;
+                has_prev_step_y = true;
+            } else {
+                step_energy_ema *= 0.65f;
+                has_prev_step_y = false;
+            }
+
+            uint8_t jbdy[44]{};
+            jbdy[0] = 'J'; jbdy[1] = 'B'; jbdy[2] = 'D'; jbdy[3] = 'Y';
+            jbdy[4] = pose.valid ? 1u : 0u;
+            jbdy[5] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(ring_scale_.load() * 100.0f)), 40, 250));
+            const uint16_t bflags = static_cast<uint16_t>(
+                (hip_ok ? 1u : 0u) |
+                (legs_ok ? 2u : 0u) |
+                (depth_fb_enabled_.load() ? 4u : 0u));
+            auto put_u16 = [&](size_t off, uint16_t v) { std::memcpy(jbdy + off, &v, 2); };
+            auto put_u32 = [&](size_t off, uint32_t v) { std::memcpy(jbdy + off, &v, 4); };
+            auto put_f32 = [&](size_t off, float v) {
+                const float clean = std::isfinite(v) ? v : 0.0f;
+                std::memcpy(jbdy + off, &clean, 4);
+            };
+            put_u16(6, bflags);
+            put_u32(8, cur_seq);
+            put_f32(12, pose.confidence);
+            put_f32(16, lat_m);
+            put_f32(20, solved.depth_offset_m);
+            put_f32(24, height_m);
+            put_f32(28, solved.body_yaw_deg);
+            put_f32(32, step_energy_ema);
+            put_f32(36, solved.head_yaw_deg);
+            put_f32(40, solved.head_pitch_deg);
+            oregion_sender.send(jbdy, sizeof(jbdy));
+
+            // Update local Room-Plane depth-based zone using pure helper + on-screen hip guard:
+            // Close or normal distance (or close override >= +0.20m) = GREEN SAFE immediately.
+            const bool hips_in_frame = hip_ok &&
+                pose.screen[LM_LEFT_HIP].visibility >= 0.50f &&
+                pose.screen[LM_RIGHT_HIP].visibility >= 0.50f &&
+                pose.screen[LM_LEFT_HIP].y < fh * 0.94f &&
+                pose.screen[LM_RIGHT_HIP].y < fh * 0.94f;
+            if (pose.valid && (solved.depth_offset_m >= 0.20f)) {
+                room_zone_state = 0u;
+            } else if (hips_in_frame) {
+                room_zone_state = classify_room_zone(solved.depth_offset_m, solved.depth_offset_m >= 0.20f, room_zone_state, ring_scale_.load());
+            } else {
+                room_zone_state = 0u;
             }
         }
 
@@ -430,6 +680,8 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
         std::string ui_status = "Searching for person...";
         if (!udp_error_banner.empty()) {
             ui_status = udp_error_banner;
+        } else if (scan_pending) {
+            ui_status = "Scanning Room (" + std::to_string(room_scan_pct) + "%)...";
         } else if (calib_pending) {
             ui_status = "Calibrating (" + std::to_string(calib_frames) + "/15)...";
         } else if (stats.track_status == TrackStatus::GraceHold) {
@@ -455,6 +707,12 @@ void TrackingPipeline::worker_loop(PipelineConfig cfg) {
             snap_.mic_active = mic.is_active();
             snap_.phone_connected = phone_rx.is_connected();
             snap_.phone_frames_rx = phone_rx.frames_received();
+            snap_.room_lat_m = room_lat_ema;
+            snap_.room_depth_m = solved.depth_offset_m;
+            snap_.room_zone = room_zone_state;
+            snap_.ring_scale = ring_scale_.load();
+            snap_.room_scan_pct = room_scan_pct;
+            snap_.room_scanned = room_scanned;
             snap_.used_detector = stats.used_detector;
             snap_.fps = fps_ema;
             snap_.infer_ms = total_infer_ms;

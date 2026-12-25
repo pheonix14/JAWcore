@@ -58,8 +58,8 @@ struct HandPoseEstimate {
     bool is_right = true;
     float confidence = 0.0f;
     bool is_grabbing = false;
-    float grab_strength = 0.0f; // [0.0, 1.0]
-    float pinch_ratio = 1.0f;   // thumb-index/middle distance / palm size
+    float grab_strength = 0.0f; // [0.0, 1.0] smooth analog pinch strength (Meta Quest PinchStrength style)
+    float pinch_ratio = 1.0f;   // thumb-index distance / palm size (normalized, scale-invariant)
     std::array<Vec3, kNumHandLandmarks> screen{};
     std::array<Vec3, kNumHandLandmarks> world{};
 };
@@ -91,7 +91,7 @@ HandPoseEstimate decode_hand_landmarks(
     const PoseRoi& roi,
     float conf_thresh);
 
-// Hysteresis pinch + fist grab detector tuned for picking up small props (e.g. apples).
+// Hysteresis pinch + analog strength detector modeled on Meta Quest Interaction SDK.
 class GrabDetector {
 public:
     void reset();
@@ -100,6 +100,7 @@ public:
 private:
     bool grabbing_ = false;
     float strength_ = 0.0f;
+    int enter_frames_ = 0;
     int missed_frames_ = 0;
 };
 

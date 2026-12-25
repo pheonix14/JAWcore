@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/hand_decode.hpp"
 #include "engine/camera_mf.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -41,6 +43,15 @@ public:
                        float r_idx_x = 0.5f, float r_idx_y = 0.5f,
                        float r_thm_x = 0.5f, float r_thm_y = 0.5f);
 
+    // Queue 100-byte JAWM Meta Quest-style full 21-joint hand + per-hand analog pinch strength packet.
+    static std::array<uint8_t, 100> encode_hand_mesh_packet(
+        const HandPoseEstimate& left, const HandPoseEstimate& right,
+        int frame_w, int frame_h, float depth_m, float yaw_deg);
+    void send_hand_mesh(const HandPoseEstimate& left, const HandPoseEstimate& right,
+                        int frame_w, int frame_h, float depth_m, float yaw_deg,
+                        uint8_t room_zone = 0, float room_lat_m = 0.0f, float room_depth_m = 0.0f,
+                        float ring_scale = 1.0f, uint8_t scan_pct = 0, bool scanned = false);
+
 private:
     void server_loop(uint16_t port);
 
@@ -50,7 +61,8 @@ private:
     std::thread thread_;
 
     std::mutex fb_mutex_;
-    uint8_t fb_pkt_[24]{};
+    uint8_t fb_pkt_[116]{};
+    size_t fb_len_ = 0;
     bool fb_dirty_ = false;
 
     std::mutex frame_mutex_;

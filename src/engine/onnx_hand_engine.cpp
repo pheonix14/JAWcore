@@ -441,21 +441,111 @@ std::array<HandPoseEstimate, 2> OnnxHandEngine::infer(
         return result;
     }
 
-    const auto palms = run_palm_detector(rgb24, width, height, stats.detect_ms);
-    for (const auto& palm : palms) {
+    const auto now_tp = std::chrono::steady_clock::now();
+    float dt = 1.0f / 30.0f;
+    if (has_infer_tp_) {
+        dt = std::clamp(std::chrono::duration<float>(now_tp - last_infer_tp_).count(), 1.0f / 120.0f, 0.1f);
+    }
+    last_infer_tp_ = now_tp;
+    has_infer_tp_ = true;
+
+    // 1. Meta Quest-style stateful ROI tracking: follow previously locked hands directly
+    //    using hand_roi_from_landmarks so dorsal/side-angle hands stay locked without palm loss.
+    std::array<bool, 2> matched{false, false};
+    auto slot_center = [](const HandPoseEstimate& h) -> Vec2 {
+        return {
+            0.5f * (h.screen[HLM_WRIST].x + h.screen[HLM_MIDDLE_MCP].x),
+            0.5f * (h.screen[HLM_WRIST].y + h.screen[HLM_MIDDLE_MCP].y)
+        };
+    };
+
+    for (size_t s = 0; s < 2; ++s) {
+        if (!slots_[s].active) continue;
         float hms = 0.0f;
-        HandPoseEstimate h = run_hand_estimator(rgb24, width, height, hand_roi_from_palm(palm), hms);
+        const PoseRoi roi = hand_roi_from_landmarks(slots_[s].last_raw, 1.95f);
+        HandPoseEstimate h = run_hand_estimator(rgb24, width, height, roi, hms);
         stats.hand_ms += hms;
-        if (!h.valid) continue;
-        const size_t slot = h.is_right ? 1u : 0u;
-        if (!result[slot].valid || h.confidence > result[slot].confidence) {
-            result[slot] = h;
+        if (h.valid) {
+            // Preserve slot identity across brief handedness flips at oblique headset angles.
+            h.is_right = (s == 1u);
+            result[s] = h;
+            matched[s] = true;
+            slots_[s].missed_frames = 0;
+            slots_[s].last_raw = h;
         }
     }
 
-    for (size_t i = 0; i < 2; ++i) {
-        grab_detectors_[i].update(result[i]);
-        if (result[i].valid) ++stats.hands_found;
+    // 2. Run BlazePalm only when a slot is empty (periodically) to discover newly entering hands.
+    const bool need_discovery = (!matched[0] || !matched[1]) &&
+                                ((!matched[0] && !matched[1]) || frames_since_palm_ >= 6);
+    if (need_discovery) {
+        frames_since_palm_ = 0;
+        const auto palms = run_palm_detector(rgb24, width, height, stats.detect_ms);
+        for (const auto& palm : palms) {
+            const Vec2 pc{0.5f * (palm.x1 + palm.x2), 0.5f * (palm.y1 + palm.y2)};
+            // Skip palms that already overlap a successfully tracked slot.
+            bool dup = false;
+            for (size_t s = 0; s < 2; ++s) {
+                if (!matched[s]) continue;
+                const Vec2 sc = slot_center(result[s]);
+                const float dx = pc.x - sc.x;
+                const float dy = pc.y - sc.y;
+                const float min_dist = std::max(56.0f, 0.65f * std::max(palm.x2 - palm.x1, palm.y2 - palm.y1));
+                if (dx * dx + dy * dy < min_dist * min_dist) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            float hms = 0.0f;
+            HandPoseEstimate h = run_hand_estimator(rgb24, width, height, hand_roi_from_palm(palm), hms);
+            stats.hand_ms += hms;
+            if (!h.valid) continue;
+
+            size_t slot = h.is_right ? 1u : 0u;
+            if (matched[slot]) {
+                const size_t other = slot ^ 1u;
+                if (!matched[other]) {
+                    slot = other;
+                } else if (h.confidence <= result[slot].confidence) {
+                    continue;
+                }
+            }
+            h.is_right = (slot == 1u);
+            result[slot] = h;
+            matched[slot] = true;
+            slots_[slot].active = true;
+            slots_[slot].missed_frames = 0;
+            slots_[slot].last_raw = h;
+            for (auto& f : slots_[slot].screen_filters) f.reset();
+            for (auto& f : slots_[slot].world_filters) f.reset();
+        }
+    } else {
+        ++frames_since_palm_;
+    }
+
+    // 3. Apply per-joint One-Euro smoothing + update analog GrabDetector per slot.
+    for (size_t s = 0; s < 2; ++s) {
+        if (matched[s] && result[s].valid) {
+            for (int j = 0; j < kNumHandLandmarks; ++j) {
+                const size_t idx = static_cast<size_t>(j);
+                result[s].screen[idx] = slots_[s].screen_filters[idx].update(result[s].screen[idx], dt);
+                result[s].world[idx] = slots_[s].world_filters[idx].update(result[s].world[idx], dt);
+            }
+            // Keep screen-space ROI in sync with filtered landmarks for rock-solid crop tracking.
+            slots_[s].last_raw = result[s];
+            ++stats.hands_found;
+        } else if (slots_[s].active) {
+            ++slots_[s].missed_frames;
+            if (slots_[s].missed_frames > 3) {
+                slots_[s].active = false;
+                slots_[s].missed_frames = 0;
+                for (auto& f : slots_[s].screen_filters) f.reset();
+                for (auto& f : slots_[s].world_filters) f.reset();
+            }
+        }
+        grab_detectors_[s].update(result[s]);
     }
     if (out_stats) *out_stats = stats;
     return result;

@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr int kSidePanelWidth = 316;
+constexpr int kSidePanelWidth = 356;
 constexpr int kTimerId = 1;
 constexpr int kIdCamCombo = 101;
 constexpr int kIdBtnStart = 102;
@@ -37,6 +37,11 @@ constexpr int kIdChkMic = 113;
 constexpr int kIdChkDepth = 114;
 constexpr int kIdBtnJawsTest = 115;
 constexpr int kIdChkRunEnter = 116;
+constexpr int kIdBtnRingDec = 117;
+constexpr int kIdBtnRingInc = 118;
+constexpr int kIdBtnScanRoom = 119;
+constexpr int kIdChkHideCam = 120;
+constexpr int kIdOregionCombo = 121;
 
 struct AppState {
     jaw::TrackingPipeline pipeline;
@@ -52,11 +57,17 @@ struct AppState {
     HWND hwnd_hand = nullptr;
     HWND hwnd_start = nullptr;
     HWND hwnd_calib = nullptr;
+    HWND hwnd_ring_dec = nullptr;
+    HWND hwnd_ring_lbl = nullptr;
+    HWND hwnd_ring_inc = nullptr;
+    HWND hwnd_scan_room = nullptr;
     HWND hwnd_mirror = nullptr;
     HWND hwnd_mic = nullptr;
     HWND hwnd_depth = nullptr;
     HWND hwnd_json = nullptr;
+    HWND hwnd_hide_cam = nullptr;
     HWND hwnd_run_enter = nullptr;
+    HWND hwnd_oregion = nullptr;
     HWND hwnd_host = nullptr;
     HWND hwnd_port = nullptr;
     HWND hwnd_apply = nullptr;
@@ -214,22 +225,28 @@ void layout_controls(int cw, int ch) {
     MoveWindow(g_app->hwnd_lbl_hand, x, 256, w, 16, TRUE);
     MoveWindow(g_app->hwnd_hand, x, 274, w, 120, TRUE);
     MoveWindow(g_app->hwnd_start, x, 306, w, 30, TRUE);
-    MoveWindow(g_app->hwnd_calib, x, 342, w, 28, TRUE);
-    MoveWindow(g_app->hwnd_mirror, x, 376, 62, 22, TRUE);
-    MoveWindow(g_app->hwnd_mic, x + 64, 376, 52, 22, TRUE);
-    MoveWindow(g_app->hwnd_depth, x + 118, 376, 92, 22, TRUE);
-    MoveWindow(g_app->hwnd_json, x + 212, 376, w - 212, 22, TRUE);
-    MoveWindow(g_app->hwnd_lbl_udp, x, 404, w, 16, TRUE);
-    MoveWindow(g_app->hwnd_host, x, 422, w - 82, 24, TRUE);
-    MoveWindow(g_app->hwnd_port, x + w - 76, 422, 76, 24, TRUE);
-    MoveWindow(g_app->hwnd_apply, x, 452, w, 24, TRUE);
-    MoveWindow(g_app->hwnd_jaws_test, x, 480, w - 94, 28, TRUE);
-    MoveWindow(g_app->hwnd_run_enter, x + w - 90, 483, 90, 22, TRUE);
+    MoveWindow(g_app->hwnd_calib, x, 340, w, 26, TRUE);
+    MoveWindow(g_app->hwnd_ring_dec, x, 370, 58, 24, TRUE);
+    MoveWindow(g_app->hwnd_ring_lbl, x + 62, 373, 56, 20, TRUE);
+    MoveWindow(g_app->hwnd_ring_inc, x + 122, 370, 58, 24, TRUE);
+    MoveWindow(g_app->hwnd_scan_room, x + 186, 370, w - 186, 24, TRUE);
+    MoveWindow(g_app->hwnd_mirror, x, 398, 60, 22, TRUE);
+    MoveWindow(g_app->hwnd_mic, x + 62, 398, 48, 22, TRUE);
+    MoveWindow(g_app->hwnd_depth, x + 112, 398, 86, 22, TRUE);
+    MoveWindow(g_app->hwnd_hide_cam, x + 200, 398, 78, 22, TRUE);
+    MoveWindow(g_app->hwnd_json, x + 280, 398, w - 280, 22, TRUE);
+    MoveWindow(g_app->hwnd_lbl_udp, x, 424, w, 16, TRUE);
+    MoveWindow(g_app->hwnd_host, x, 442, w - 86, 24, TRUE);
+    MoveWindow(g_app->hwnd_port, x + w - 80, 442, 80, 24, TRUE);
+    MoveWindow(g_app->hwnd_apply, x, 470, w, 24, TRUE);
+    MoveWindow(g_app->hwnd_oregion, x, 498, w - 96, 120, TRUE);
+    MoveWindow(g_app->hwnd_run_enter, x + w - 90, 500, 90, 22, TRUE);
+    MoveWindow(g_app->hwnd_jaws_test, x, 526, w, 26, TRUE);
 
-    const int log_header_y = 516;
+    const int log_header_y = 558;
     MoveWindow(g_app->hwnd_lbl_log, x, log_header_y + 4, 96, 18, TRUE);
-    MoveWindow(g_app->hwnd_btn_open_log, x + w - 146, log_header_y, 70, 22, TRUE);
-    MoveWindow(g_app->hwnd_btn_clear_log, x + w - 70, log_header_y, 70, 22, TRUE);
+    MoveWindow(g_app->hwnd_btn_open_log, x + w - 150, log_header_y, 72, 22, TRUE);
+    MoveWindow(g_app->hwnd_btn_clear_log, x + w - 72, log_header_y, 72, 22, TRUE);
     const int log_y = log_header_y + 26;
     const int log_h = std::max(72, ch - log_y - 32);
     MoveWindow(g_app->hwnd_log_box, x, log_y, w, log_h, TRUE);
@@ -297,15 +314,24 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             g_app->hwnd_start = make(L"BUTTON", L"START TRACKING", BS_PUSHBUTTON, kIdBtnStart, g_app->ui_font);
             g_app->hwnd_calib = make(L"BUTTON", L"CALIBRATE NEUTRAL POSE", BS_PUSHBUTTON, kIdBtnCalib, g_app->ui_font);
+            g_app->hwnd_ring_dec = make(L"BUTTON", L"RING -", BS_PUSHBUTTON, kIdBtnRingDec, g_app->ui_font);
+            g_app->hwnd_ring_lbl = make(L"STATIC", L"1.00x", SS_CENTER, 0, g_app->ui_font);
+            g_app->hwnd_ring_inc = make(L"BUTTON", L"RING +", BS_PUSHBUTTON, kIdBtnRingInc, g_app->ui_font);
+            g_app->hwnd_scan_room = make(L"BUTTON", L"SCAN ROOM", BS_PUSHBUTTON, kIdBtnScanRoom, g_app->ui_font);
             g_app->hwnd_mirror = make(L"BUTTON", L"Mirror", BS_AUTOCHECKBOX, kIdChkMirror, g_app->ui_font);
             g_app->hwnd_mic = make(L"BUTTON", L"Mic", BS_AUTOCHECKBOX, kIdChkMic, g_app->ui_font);
             g_app->hwnd_depth = make(L"BUTTON", L"Depth F/B", BS_AUTOCHECKBOX, kIdChkDepth, g_app->ui_font);
+            g_app->hwnd_hide_cam = make(L"BUTTON", L"Hide Cam", BS_AUTOCHECKBOX, kIdChkHideCam, g_app->ui_font);
             g_app->hwnd_json = make(L"BUTTON", L"JSON", BS_AUTOCHECKBOX, kIdChkJson, g_app->ui_font);
             g_app->hwnd_lbl_udp = make(L"STATIC", L"UDP Target (Host / Port)", 0, 0, g_app->ui_font);
             g_app->hwnd_host = make(L"EDIT", L"127.0.0.1", WS_BORDER | ES_AUTOHSCROLL, kIdEditHost, g_app->ui_font);
             g_app->hwnd_port = make(L"EDIT", L"11236", WS_BORDER | ES_NUMBER | ES_CENTER, kIdEditPort, g_app->ui_font);
             g_app->hwnd_apply = make(L"BUTTON", L"APPLY UDP TARGET", BS_PUSHBUTTON, kIdBtnApply, g_app->ui_font);
-            g_app->hwnd_jaws_test = make(L"BUTTON", L"JAWS TEST RUNNER", BS_PUSHBUTTON, kIdBtnJawsTest, g_app->ui_font);
+            g_app->hwnd_oregion = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kIdOregionCombo, g_app->ui_font);
+            SendMessageW(g_app->hwnd_oregion, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"OREGION 1 (South Iceland)"));
+            SendMessageW(g_app->hwnd_oregion, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"OREGION 2 (Vision Pro XR)"));
+            SendMessageW(g_app->hwnd_oregion, CB_SETCURSEL, 1, 0);
+            g_app->hwnd_jaws_test = make(L"BUTTON", L"LAUNCH SELECTED OREGION", BS_PUSHBUTTON, kIdBtnJawsTest, g_app->ui_font);
             g_app->hwnd_run_enter = make(L"BUTTON", L"Run->Enter", BS_AUTOCHECKBOX, kIdChkRunEnter, g_app->ui_font);
             SendMessageW(g_app->hwnd_run_enter, BM_SETCHECK, BST_CHECKED, 0);
             g_app->hwnd_lbl_log = make(L"STATIC", L"Live Logger", 0, 0, g_app->ui_font);
@@ -413,6 +439,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (id == kIdBtnCalib) {
                 g_app->pipeline.request_calibrate();
+            } else if (id == kIdBtnRingDec || id == kIdBtnRingInc) {
+                const float delta = (id == kIdBtnRingInc) ? 0.15f : -0.15f;
+                g_app->pipeline.set_ring_scale(g_app->pipeline.get_ring_scale() + delta);
+                const float sc = g_app->pipeline.get_ring_scale();
+                wchar_t rbuf[32];
+                std::swprintf(rbuf, 32, L"%.2fx", sc);
+                SetWindowTextW(g_app->hwnd_ring_lbl, rbuf);
+                char lbuf[96];
+                std::snprintf(lbuf, sizeof(lbuf), "Ring Manager scale=%.2fx (walk=%.2fm run=%.2fm edge=%.2fm)",
+                              sc, 0.18f * sc, 0.42f * sc, 0.72f * sc);
+                jaw::Logger::instance().info("RING", lbuf);
+            } else if (id == kIdBtnScanRoom) {
+                g_app->pipeline.request_room_scan();
             } else if (id == kIdChkMirror) {
                 g_app->pipeline.set_mirror(
                     SendMessageW(g_app->hwnd_mirror, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -422,6 +461,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == kIdChkDepth) {
                 g_app->pipeline.set_depth_fb_enabled(
                     SendMessageW(g_app->hwnd_depth, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            } else if (id == kIdChkHideCam) {
+                const bool hide = (SendMessageW(g_app->hwnd_hide_cam, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                g_app->renderer.set_hide_camera(hide);
+                jaw::Logger::instance().info("UI", hide ? "Camera preview hidden (tracking continues)" : "Camera preview visible");
             } else if (id == kIdChkRunEnter) {
                 g_app->pipeline.set_run_enter_enabled(
                     SendMessageW(g_app->hwnd_run_enter, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -440,22 +483,38 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_app->pipeline.update_udp_target(host, static_cast<uint16_t>(port_i));
                 }
             } else if (id == kIdBtnJawsTest) {
-                // Launch JAWS central server + Unreal Engine 5.8 JAW in real time
-                const char* jaws_exe = "F:\\JAWS_server\\jaws_server.exe";
-                const char* jaws_dir = "F:\\JAWS_server";
+                // Launch JAWS central server + selected Unreal Engine 5.8 target (OREGION 1 or OREGION 2)
+                const int target_sel = static_cast<int>(SendMessageW(g_app->hwnd_oregion, CB_GETCURSEL, 0, 0));
+                const bool is_oregion2 = (target_sel == 1);
+                const char* jaws_exe = "F:\\JAWP\\JAWS_server\\jaws_server.exe";
+                const char* jaws_dir = "F:\\JAWP\\JAWS_server";
                 const char* ue_exe = "E:\\UE_5.8\\Engine\\Binaries\\Win64\\UnrealEditor.exe";
-                const char* ue_args = "\"F:\\UE_Projects\\JAW\\JAW.uproject\"";
+                const char* ue_proj = is_oregion2 ? "F:\\JAWP\\oregion2\\Oregion2.uproject"
+                                                  : "F:\\JAWP\\JAW_UE\\JAW.uproject";
+                const char* ue_args = is_oregion2 ? "\"F:\\JAWP\\oregion2\\Oregion2.uproject\""
+                                                  : "\"F:\\JAWP\\JAW_UE\\JAW.uproject\"";
+                const char* ue_dir  = is_oregion2 ? "F:\\JAWP\\oregion2"
+                                                  : "F:\\JAWP\\JAW_UE";
                 if (file_exists_a(jaws_exe)) {
-                    ShellExecuteA(hwnd, "open", jaws_exe, nullptr, jaws_dir, SW_SHOWNORMAL);
+                    ShellExecuteA(hwnd, "open", jaws_exe, nullptr, jaws_dir, SW_SHOWMINNOACTIVE);
                     jaw::Logger::instance().info("JAWS", "Started JAWS server (TCP :11239 ctrl, :11240 stream, UDP :11238 gyro)");
                 } else {
-                    jaw::Logger::instance().warn("JAWS", "Missing F:\\JAWS_server\\jaws_server.exe");
+                    jaw::Logger::instance().warn("JAWS", "Missing F:\\JAWP\\JAWS_server\\jaws_server.exe");
                 }
-                if (file_exists_a(ue_exe) && file_exists_a("F:\\UE_Projects\\JAW\\JAW.uproject")) {
-                    ShellExecuteA(hwnd, "open", ue_exe, ue_args, "F:\\UE_Projects\\JAW", SW_SHOWNORMAL);
-                    jaw::Logger::instance().info("JAWS", "Launching JAW UE 5.8 SouthIceland (-game 1280x720)");
+                if (is_oregion2 && file_exists_a("F:\\JAWP\\oregion2\\server\\oregion2_service.py")) {
+                    ShellExecuteA(hwnd, "open", "python",
+                                  "\"F:\\JAWP\\oregion2\\server\\oregion2_service.py\"",
+                                  "F:\\JAWP\\oregion2\\server", SW_SHOWMINNOACTIVE);
+                    jaw::Logger::instance().info("OREGION2", "Started oregion2_service.py on port :11245");
+                }
+                if (file_exists_a(ue_exe) && file_exists_a(ue_proj)) {
+                    ShellExecuteA(hwnd, "open", ue_exe, ue_args, ue_dir, SW_SHOWNORMAL);
+                    jaw::Logger::instance().info(
+                        is_oregion2 ? "OREGION2" : "OREGION1",
+                        is_oregion2 ? "Launching OREGION 2 Vision Pro XR (UE 5.8)"
+                                    : "Launching OREGION 1 South Iceland (UE 5.8)");
                 } else {
-                    jaw::Logger::instance().warn("JAWS", "Missing UE 5.8 or F:\\UE_Projects\\JAW\\JAW.uproject");
+                    jaw::Logger::instance().warn("JAWS", std::string("Missing UE 5.8 or ") + ue_proj);
                 }
                 if (!g_app->pipeline.is_running()) {
                     start_tracking_from_ui();
@@ -499,8 +558,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize.x = 1080;
-            mmi->ptMinTrackSize.y = 600;
+            mmi->ptMinTrackSize.x = 1120;
+            mmi->ptMinTrackSize.y = 660;
             return 0;
         }
         case WM_DESTROY:

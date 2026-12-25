@@ -2,6 +2,7 @@
 
 #include "core/one_euro_filter.hpp"
 #include "core/pose_types.hpp"
+#include "core/room_depth.hpp"
 #include "core/tracking_stabilizer.hpp"
 
 #include <array>
@@ -38,6 +39,7 @@ public:
 
     void set_depth_tracking_enabled(bool enabled) { depth_enabled_ = enabled; }
     void recalibrate_baseline();
+    void apply_room_scan_baseline(float torso_px, float sh_comp_px, float frame_w, float frame_h);
 
     PoseEstimate infer(
         const uint8_t* rgb24,
@@ -66,8 +68,7 @@ private:
     std::array<bool, 17> f_active_{};
 
     // Baseline & filters for smooth F/B depth, body turn yaw, and stable head pose
-    bool has_baseline_ = false;
-    float baseline_scale_px_ = 0.0f;
+    RoomDepthEstimator room_depth_est_{};
     float max_sh_torso_ratio_ = 0.72f;
     OneEuroFilter depth_filter_{0.8f, 0.02f, 1.0f};
     OneEuroFilter body_yaw_filter_{0.9f, 0.02f, 1.0f};

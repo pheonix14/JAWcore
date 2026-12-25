@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/hand_decode.hpp"
+#include "core/one_euro_filter.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -60,6 +62,17 @@ private:
     std::string model_summary_;
     std::vector<Vec2> anchors_;
     std::array<GrabDetector, 2> grab_detectors_{};
+    struct TrackSlot {
+        bool active = false;
+        int missed_frames = 0;
+        HandPoseEstimate last_raw{};
+        std::array<OneEuroFilter3D, kNumHandLandmarks> screen_filters{};
+        std::array<OneEuroFilter3D, kNumHandLandmarks> world_filters{};
+    };
+    std::array<TrackSlot, 2> slots_{};
+    int frames_since_palm_ = 999;
+    std::chrono::steady_clock::time_point last_infer_tp_{};
+    bool has_infer_tp_ = false;
     SessionState* state_ = nullptr;
 };
 

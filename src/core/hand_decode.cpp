@@ -213,15 +213,18 @@ HandPoseEstimate decode_hand_landmarks(
 void GrabDetector::reset() {
     grabbing_ = false;
     strength_ = 0.0f;
+    enter_frames_ = 0;
     missed_frames_ = 0;
 }
 
 void GrabDetector::update(HandPoseEstimate& hand) {
     if (!hand.valid) {
         ++missed_frames_;
+        enter_frames_ = 0;
         if (missed_frames_ > 2) {
             grabbing_ = false;
             strength_ *= 0.65f;
+            if (strength_ < 0.02f) strength_ = 0.0f;
         }
         hand.is_grabbing = grabbing_;
         hand.grab_strength = grabbing_ ? std::clamp(strength_, 0.0f, 1.0f) : 0.0f;
@@ -230,36 +233,66 @@ void GrabDetector::update(HandPoseEstimate& hand) {
     }
     missed_frames_ = 0;
 
-    // Combine 3D world pinch ratio with scale-invariant 2D screen pinch ratio so dorsal/side-view
-    // headset POV hands trigger accurately even when monocular 3D depth stretches thumb/index apart.
+    // Meta Quest-style scale-invariant pinch metric:
+    // Use max(palm_length, palm_width) when palm knuckles are populated so tilting the hand
+    // toward/away from the headset camera does not collapse the denominator and fake a pinch.
     const Vec3 wrist = hand.world[HLM_WRIST];
-    const float palm_3d = std::max(0.02f, length(hand.world[HLM_MIDDLE_MCP] - wrist));
+    float palm_3d = length(hand.world[HLM_MIDDLE_MCP] - wrist);
+    const float span_3d = length(hand.world[HLM_INDEX_MCP] - hand.world[HLM_PINKY_MCP]);
+    if (span_3d > 0.015f) {
+        palm_3d = std::max(palm_3d, span_3d * 1.15f);
+    }
+    palm_3d = std::max(0.02f, palm_3d);
     const float pinch_3d = length(hand.world[HLM_THUMB_TIP] - hand.world[HLM_INDEX_TIP]) / palm_3d;
 
     const float dx_p = hand.screen[HLM_MIDDLE_MCP].x - hand.screen[HLM_WRIST].x;
     const float dy_p = hand.screen[HLM_MIDDLE_MCP].y - hand.screen[HLM_WRIST].y;
-    const float palm_2d = std::sqrt(dx_p * dx_p + dy_p * dy_p);
+    float palm_2d = std::sqrt(dx_p * dx_p + dy_p * dy_p);
+    const float dx_s = hand.screen[HLM_INDEX_MCP].x - hand.screen[HLM_PINKY_MCP].x;
+    const float dy_s = hand.screen[HLM_INDEX_MCP].y - hand.screen[HLM_PINKY_MCP].y;
+    const float span_2d = std::sqrt(dx_s * dx_s + dy_s * dy_s);
+    if (span_2d > 10.0f) {
+        palm_2d = std::max(palm_2d, span_2d * 1.15f);
+    }
+
     float pinch_idx = pinch_3d;
     if (palm_2d > 14.0f) {
         const float dx_t = hand.screen[HLM_THUMB_TIP].x - hand.screen[HLM_INDEX_TIP].x;
         const float dy_t = hand.screen[HLM_THUMB_TIP].y - hand.screen[HLM_INDEX_TIP].y;
         const float pinch_2d = std::sqrt(dx_t * dx_t + dy_t * dy_t) / palm_2d;
+        // Blend dorsal/side-angle 2D proximity with 3D metric (favor the tighter signal for
+        // headset POV where monocular world.z stretches apart).
         pinch_idx = std::min(pinch_3d, pinch_2d);
     }
 
-    const float pinch_strength = std::clamp((0.88f - pinch_idx) / 0.56f, 0.0f, 1.0f);
+    // Continuous analog ramp [0..1] drives Meta Quest-style shrinking PinchRing before snap.
+    const float raw_strength = std::clamp((0.92f - pinch_idx) / (0.92f - 0.30f), 0.0f, 1.0f);
+    // Asymmetric smoothing: responsive closing (0.58 new), calm opening (0.42 new).
+    const float alpha = (raw_strength > strength_) ? 0.58f : 0.42f;
+    strength_ = strength_ * (1.0f - alpha) + raw_strength * alpha;
 
+    // Schmitt-trigger hysteresis + crisp confirm (immediate on deep pinch < 0.36, 2-frame debounce
+    // only on borderline 0.36..0.48 so grazing noise does not strobe).
     if (!grabbing_) {
-        if (pinch_idx < 0.48f) {
+        if (pinch_idx < 0.36f) {
             grabbing_ = true;
+            enter_frames_ = 0;
+        } else if (pinch_idx < 0.48f) {
+            ++enter_frames_;
+            if (enter_frames_ >= 2) {
+                grabbing_ = true;
+                enter_frames_ = 0;
+            }
+        } else {
+            enter_frames_ = 0;
         }
     } else {
+        enter_frames_ = 0;
         if (pinch_idx > 0.66f) {
             grabbing_ = false;
         }
     }
 
-    strength_ = strength_ * 0.50f + pinch_strength * 0.50f;
     hand.pinch_ratio = std::clamp(pinch_idx, 0.0f, 4.0f);
     hand.is_grabbing = grabbing_;
     hand.grab_strength = std::clamp(strength_, 0.0f, 1.0f);

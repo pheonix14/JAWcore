@@ -166,8 +166,7 @@ OnnxRtmoEngine::OnnxRtmoEngine() : state_(new State()) {
 }
 
 void OnnxRtmoEngine::recalibrate_baseline() {
-    has_baseline_ = false;
-    baseline_scale_px_ = 0.0f;
+    room_depth_est_.reset();
     max_sh_torso_ratio_ = 0.72f;
     last_depth_m_ = 0.0f;
     last_body_yaw_deg_ = 0.0f;
@@ -177,6 +176,12 @@ void OnnxRtmoEngine::recalibrate_baseline() {
     body_yaw_filter_.reset();
     head_yaw_filter_.reset();
     head_pitch_filter_.reset();
+}
+
+void OnnxRtmoEngine::apply_room_scan_baseline(float torso_px, float sh_comp_px, float frame_w, float frame_h) {
+    room_depth_est_.apply_scanned_baseline(torso_px, sh_comp_px, frame_w, frame_h);
+    last_depth_m_ = 0.0f;
+    depth_filter_.reset();
 }
 
 OnnxRtmoEngine::~OnnxRtmoEngine() {
@@ -578,33 +583,20 @@ PoseEstimate OnnxRtmoEngine::infer(
         const bool lear_ok = lear.visibility >= 0.40f;
         const bool rear_ok = rear.visibility >= 0.40f;
 
-        const float scale_px = (torso_px > 28.0f) ? torso_px : ((sh_w > 28.0f) ? (sh_w * 1.32f) : 0.0f);
-        if (scale_px > 28.0f) {
-            if (!has_baseline_) {
-                baseline_scale_px_ = scale_px;
-                has_baseline_ = true;
-            }
-            if (depth_enabled_ && baseline_scale_px_ > 1.0f) {
-                // +X toward camera (step forward), -X away from camera (step back), kept hero-framed
-                const float raw_depth = std::clamp(1.25f * (1.0f - baseline_scale_px_ / scale_px), -0.80f, 0.80f);
-                last_depth_m_ = depth_filter_.update(raw_depth, safe_dt);
-            } else {
-                last_depth_m_ = depth_filter_.update(0.0f, safe_dt);
-            }
-        }
-        est.depth_offset_m = last_depth_m_;
-
-        // Body turning (yaw) from shoulder/torso foreshortening + front/back shoulder swap detection
-        float raw_body_yaw = 0.0f;
+        const bool both_sh_seen = (lsh.visibility >= 0.45f && rsh.visibility >= 0.45f);
+        const bool hips_on_screen = hip_ok &&
+                                    lhip.visibility >= 0.50f && rhip.visibility >= 0.50f &&
+                                    lhip.y < static_cast<float>(height) * 0.94f &&
+                                    rhip.y < static_cast<float>(height) * 0.94f;
         const bool face_seen =
             est.screen[LM_NOSE].visibility >= 0.45f ||
             est.screen[LM_LEFT_EYE].visibility >= 0.45f ||
             est.screen[LM_RIGHT_EYE].visibility >= 0.45f;
-        const bool both_sh_seen = (lsh.visibility >= 0.45f && rsh.visibility >= 0.45f);
         // Facing front in mirrored camera: anatomical left shoulder (viewer-right) has x > right shoulder.
         // Facing back: shoulders swap horizontally (rsh.x > lsh.x) with no face visible.
         const bool facing_back = !face_seen && both_sh_seen && (rsh.x > lsh.x + 12.0f);
 
+        float raw_body_yaw = 0.0f;
         if (facing_back) {
             raw_body_yaw = 180.0f;
         } else if (sh_w > 20.0f && torso_px > 24.0f) {
@@ -628,6 +620,28 @@ PoseEstimate OnnxRtmoEngine::infer(
         }
         last_body_yaw_deg_ = body_yaw_filter_.update(raw_body_yaw, safe_dt);
         est.body_yaw_deg = last_body_yaw_deg_;
+
+        // Separate torso/shoulder baselines + foreshortening compensation + close-range physical guard
+        if (depth_enabled_) {
+            RoomDepthInput rin{};
+            rin.frame_w = static_cast<float>(width);
+            rin.frame_h = static_cast<float>(height);
+            rin.bbox_w = std::max(0.0f, est.bbox_x2 - est.bbox_x1);
+            rin.bbox_h = std::max(0.0f, est.bbox_y2 - est.bbox_y1);
+            rin.shoulder_w_px = sh_w;
+            rin.torso_px = hips_on_screen ? torso_px : 0.0f;
+            rin.body_yaw_deg = last_body_yaw_deg_;
+            rin.shoulders_valid = both_sh_seen && (sh_w > 24.0f);
+            rin.hips_on_screen = hips_on_screen;
+            const RoomDepthResult dres = room_depth_est_.update(rin);
+            last_depth_m_ = depth_filter_.update(dres.depth_m, safe_dt);
+            if (dres.is_close_override) {
+                last_depth_m_ = std::max(last_depth_m_, 0.25f);
+            }
+        } else {
+            last_depth_m_ = depth_filter_.update(0.0f, safe_dt);
+        }
+        est.depth_offset_m = last_depth_m_;
 
         // Head yaw + pitch relative to ears/shoulders (returns cleanly to 0 when head is cropped off)
         float raw_hy = 0.0f;

@@ -58,6 +58,12 @@ struct UiSnapshot {
     bool mic_active = false;
     bool phone_connected = false;
     uint64_t phone_frames_rx = 0;
+    float room_lat_m = 0.0f;
+    float room_depth_m = 0.0f;
+    uint8_t room_zone = 0; // 0=IDLE, 1=WALK, 2=RUN, 3=EDGE
+    float ring_scale = 1.0f;
+    uint8_t room_scan_pct = 0;
+    bool room_scanned = false;
     bool used_detector = false;
     float fps = 0.0f;
     float infer_ms = 0.0f;
@@ -82,6 +88,9 @@ public:
     bool is_running() const { return running_.load(); }
 
     void request_calibrate();
+    void request_room_scan();
+    void set_ring_scale(float scale) { ring_scale_.store(scale < 0.40f ? 0.40f : (scale > 2.50f ? 2.50f : scale)); }
+    float get_ring_scale() const { return ring_scale_.load(); }
     void set_mirror(bool enabled) { mirror_.store(enabled); }
     void set_debug_json(bool enabled) { debug_json_.store(enabled); }
     void set_hand_mode(HandInputMode mode) { hand_mode_.store(static_cast<int>(mode)); }
@@ -97,6 +106,8 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> calibrate_requested_{false};
+    std::atomic<bool> room_scan_requested_{false};
+    std::atomic<float> ring_scale_{1.0f};
     std::atomic<bool> mirror_{true};
     std::atomic<bool> debug_json_{false};
     std::atomic<int> hand_mode_{static_cast<int>(HandInputMode::PhoneCam)};

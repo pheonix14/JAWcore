@@ -15,6 +15,8 @@ public:
     RendererGDI& operator=(const RendererGDI&) = delete;
 
     void render(HDC target_dc, const RECT& client_rect, const UiSnapshot& snap, int side_panel_width, float dt_sec);
+    void set_hide_camera(bool hide) { hide_camera_ = hide; }
+    bool hide_camera() const { return hide_camera_; }
 
     Viewport3D& viewport3d() { return viewport3d_; }
     RECT last_viewport3d_rect() const { return last_vp3d_rect_; }
@@ -31,6 +33,7 @@ private:
 
     Viewport3D viewport3d_;
     RECT last_vp3d_rect_{};
+    bool hide_camera_ = false;
 
     HFONT font_title_ = nullptr;
     HFONT font_body_ = nullptr;
